@@ -17,6 +17,24 @@ import type {
   UserPersonaChange,
 } from '../core/types';
 import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
+
+type UiTheme = 'dark' | 'contrast' | 'eye' | 'paper';
+const UI_THEME_KEY = 'tavern-in-agy-ui-theme';
+const UI_THEMES: Array<{ value: UiTheme; label: string }> = [
+  { value: 'dark', label: '暖墨深色（默认）' },
+  { value: 'contrast', label: '高亮暖黑' },
+  { value: 'eye', label: '护眼茶灰' },
+  { value: 'paper', label: '宣纸亮色' },
+];
+function readStoredUiTheme(): UiTheme {
+  try {
+    const raw = window.localStorage.getItem(UI_THEME_KEY);
+    if (raw === 'dark' || raw === 'contrast' || raw === 'eye' || raw === 'paper') return raw;
+  } catch {
+    // ignore storage access errors in restricted iframes
+  }
+  return 'dark';
+}
 import { CharacterCardLibrary } from './CharacterCardLibrary';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
 import {
@@ -521,6 +539,21 @@ export function AppView() {
   const [draftUiScale, setDraftUiScale] = useState<number | null>(null);
   const [draftFontSize, setDraftFontSize] = useState<number | null>(null);
   const [draftLineHeight, setDraftLineHeight] = useState<number | null>(null);
+  const [uiTheme, setUiTheme] = useState<UiTheme>(readStoredUiTheme);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (uiTheme === 'dark') {
+      delete root.dataset.theme;
+    } else {
+      root.dataset.theme = uiTheme;
+    }
+    try {
+      window.localStorage.setItem(UI_THEME_KEY, uiTheme);
+    } catch {
+      // ignore storage access errors in restricted iframes
+    }
+  }, [uiTheme]);
   const [authorsNoteDraft, setAuthorsNoteDraft] = useState<string>('');
   const [memoryPromptDraft, setMemoryPromptDraft] = useState<string>('');
   const [recentFloorsDraft, setRecentFloorsDraft] = useState<string>('10');
@@ -4445,6 +4478,7 @@ export function AppView() {
                       setDraftUiScale(null);
                       setDraftFontSize(null);
                       setDraftLineHeight(null);
+                      setUiTheme('dark');
                       callTool('story_app_update_config', {
                         uiScale: 100,
                         proseFontSize: 14,
@@ -4455,6 +4489,22 @@ export function AppView() {
                   >
                     恢复默认
                   </button>
+                </div>
+                <div className="row">
+                  <span className="muted">界面主题</span>
+                  <select
+                    className="input"
+                    aria-label="界面主题"
+                    style={{ width: 150 }}
+                    value={uiTheme}
+                    onChange={(e) => setUiTheme(e.target.value as UiTheme)}
+                  >
+                    {UI_THEMES.map((item) => (
+                      <option key={item.value} value={item.value}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div className="row">
                   <span className="muted">页面整体缩放：{uiScale}%</span>
