@@ -8,7 +8,7 @@
   - 示例：`0.11.0-local.1` 表示基于上游 `v0.11.0` 的第 1 版局部定制。
   - **为什么不用 `0.11.1` / `0.12.0`**：避免和上游正式发版撞号。
   - **为什么不用 `+local.1`**：build metadata 在部分 UI/校验里会被忽略；`-local.1` 在侧栏底部、插件清单、`package.json` 和安装日志中都会完整显示。
-- **版本号必须同步的 5 处**（`tests/version-mismatch.test.ts` 会校验前 4 处严格相等）：
+- **版本号必须同步的 5 处**（`tests/version-mismatch.test.ts` 会校验前 4 处严格相等；`npm run bump -- <新版本号>` 一条命令改齐 5 处并回读自验）：
   1. `package.json` → `"version"`
   2. `package-lock.json` → 根 `version` 与 `packages[""].version`
   3. `plugin/plugin.json` → `"version"`
@@ -25,7 +25,7 @@
 git fetch upstream --tags
 git checkout local/theme-switcher
 git merge upstream/main          # 遇到版本冲突时保留最新上游号 + -local.1
-# 更新上述 5 处版本号为 <新上游号>-local.1
+npm run bump -- <新上游号>-local.1   # 一次改齐 5 处版本号并回读自验
 npm run gate                     # typecheck（含 UI strict）+ 全量 Vitest（含 version-mismatch）+ 构建
 npm run install:plugin
 ```
@@ -52,7 +52,11 @@ npm run install:plugin
    - 5 处版本号统一标记为 `0.11.0-local.1`。
    - 新增本文件 `LOCAL_CHANGES.md`。
 
-### 未发版定制（仅开发闸门与 CI，不改变运行时产物，版本号维持 `0.11.0-local.1`）
+### `0.11.0-local.2`（2026-12-21，基于 `upstream/main` `20af8fe` / `v0.11.0`）
 
-6. **fork 分支接入 CI**：`.github/workflows/ci.yml` 的 `push` 触发分支由 `[main, dev]` 扩为 `[main, dev, "local/**"]`，使 `origin/local/*` 分支的推送也走 typecheck + test + build 全闸门；`pull_request` 触发分支保持不变。
-7. **新增 `npm run gate` 汇总闸门**：`package.json` 新增 `gate` = `npm run typecheck && vitest run && npm run build`；本文 §2 的合并上游流程已同步改为单条 `npm run gate` + `npm run install:plugin`。
+相对 `0.11.0-local.1` 的定制改动（仅开发工具链，**不改变任何运行时行为**）：
+
+1. **`npm run bump` 版本号一键同步**（`scripts/bump-version.mjs`）：一条命令改齐上述 5 处版本号，改后逐文件回读自验；传当前版本号时幂等跳过。§1 与 §2 的合并流程已同步引用。
+2. **fork 分支接入 CI**：`.github/workflows/ci.yml` 的 `push` 触发分支由 `[main, dev]` 扩为 `[main, dev, "local/**"]`，使 `origin/local/*` 分支的推送也走 typecheck + test + build 全闸门；`pull_request` 触发分支保持不变。
+3. **新增 `npm run gate` 汇总闸门**：`package.json` 新增 `gate` = `npm run typecheck && vitest run && npm run build`；本文 §2 的合并上游流程已同步改为单条 `npm run gate` + `npm run install:plugin`。
+4. 版本号 5 处统一标记为 `0.11.0-local.2`。

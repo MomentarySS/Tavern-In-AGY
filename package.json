@@ -1,6 +1,6 @@
 {
   "name": "tavern-in-agy",
-  "version": "0.11.0-local.1",
+  "version": "0.11.0-local.2",
   "license": "Apache-2.0",
   "description": "Local interactive fiction and character-card roleplay studio plugin built natively for Antigravity (MCP App + Local MCP Server + Lifecycle Hooks)",
   "type": "module",
@@ -13,7 +13,8 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "install:plugin": "node scripts/install-plugin.mjs",
     "update": "git pull && npm install && npm run build && npm run install:plugin",
-    "gate": "npm run typecheck && vitest run && npm run build"
+    "gate": "npm run typecheck && vitest run && npm run build",
+    "bump": "node scripts/bump-version.mjs"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.77.0",
