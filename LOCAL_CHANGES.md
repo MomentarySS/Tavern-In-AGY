@@ -59,4 +59,5 @@ npm run install:plugin
 1. **`npm run bump` 版本号一键同步**（`scripts/bump-version.mjs`）：一条命令改齐上述 5 处版本号，改后逐文件回读自验；传当前版本号时幂等跳过。§1 与 §2 的合并流程已同步引用。
 2. **fork 分支接入 CI**：`.github/workflows/ci.yml` 的 `push` 触发分支由 `[main, dev]` 扩为 `[main, dev, "local/**"]`，并新增 `workflow_dispatch` 手动触发入口，使 `origin/local/*` 分支的推送也走 typecheck + test + build 全闸门、可随时手动重跑；`pull_request` 触发分支保持不变。
 3. **新增 `npm run gate` 汇总闸门**：`package.json` 新增 `gate` = `npm run typecheck && vitest run && npm run build`；本文 §2 的合并上游流程已同步改为单条 `npm run gate` + `npm run install:plugin`。
-4. 版本号 5 处统一标记为 `0.11.0-local.2`。
+4. **500 楼浸泡闸门（`tests/soak-500f.test.ts` + `npm run soak`）**：合成 500 楼 JSONL 档案，锁定长程路径的行为与耗时回归——150k 上下文预算填充（标准 / token 收紧 / byte 收紧 / 记忆窗口四种模式）、租约指纹（追加不退役、改楼退役、内容键稳定）、世界书扫描与冷却去重（6 楼缓冲命中、预算截断、冷却过期再放行）、回滚重索引与 500 楼追加速度。耗时上限按 10 倍实测值宽松设定，只抓 O(n²) 级回归；整文件 1.4s，常驻全量套件与 CI。
+5. 版本号 5 处统一标记为 `0.11.0-local.2`。

@@ -14,7 +14,8 @@
     "install:plugin": "node scripts/install-plugin.mjs",
     "update": "git pull && npm install && npm run build && npm run install:plugin",
     "gate": "npm run typecheck && vitest run && npm run build",
-    "bump": "node scripts/bump-version.mjs"
+    "bump": "node scripts/bump-version.mjs",
+    "soak": "vitest run tests/soak-500f.test.ts"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.77.0",
