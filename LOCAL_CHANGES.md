@@ -1,0 +1,55 @@
+# Local Fork Changes (`local/theme-switcher`)
+
+本文件独立记录本 fork（`origin`）相对原上游（`upstream`: `FACK-ANTHROPEEC/Tavern-In-AGY`）的所有差异与版本区分规则。之所以独立建档而不写在 `PROGRESS.md`，是为了避免每次合入上游发版时产生文档冲突。
+
+## 1. 与上游的区分规范
+
+- **版本号格式**：`<上游版本号>-local.<本地修订号>`
+  - 示例：`0.11.0-local.1` 表示基于上游 `v0.11.0` 的第 1 版局部定制。
+  - **为什么不用 `0.11.1` / `0.12.0`**：避免和上游正式发版撞号。
+  - **为什么不用 `+local.1`**：build metadata 在部分 UI/校验里会被忽略；`-local.1` 在侧栏底部、插件清单、`package.json` 和安装日志中都会完整显示。
+- **版本号必须同步的 5 处**（`tests/version-mismatch.test.ts` 会校验前 4 处严格相等）：
+  1. `package.json` → `"version"`
+  2. `package-lock.json` → 根 `version` 与 `packages[""].version`
+  3. `plugin/plugin.json` → `"version"`
+  4. `src/agy/mcp-server.ts` → `export const RUNTIME_VERSION`
+  5. `src/ui/App.tsx` → `const UI_VERSION`
+- **分支与标签**：
+  - `main`：尽量保持与 `upstream/main` 同步，只做 fast-forward。
+  - `local/theme-switcher`：当前本地定制分支，只保留本文件列出的定制改动。
+  - 本地 tag 可用 `v0.11.0-local.1` 标记，不覆盖上游 `v0.11.0`。
+
+## 2. 合并上游的标准流程
+
+```bash
+git fetch upstream --tags
+git checkout local/theme-switcher
+git merge upstream/main          # 遇到版本冲突时保留最新上游号 + -local.1
+# 更新上述 5 处版本号为 <新上游号>-local.1
+npm run typecheck
+npx vitest run tests/version-mismatch.test.ts
+npm run build
+npm run install:plugin
+```
+
+## 3. 版本记录
+
+### `0.11.0-local.1`（2026-12-21，基于 `upstream/main` `20af8fe` / `v0.11.0`）
+
+相对上游 `v0.11.0` 的全部定制改动（共 9 个文件，核心功能集中在 UI 主题与工程检查）：
+
+1. **多主题切换器 + `rgba` 语义变量化**（`4e3d020`）
+   - `src/ui/App.tsx`（+50）：顶栏新增主题切换下拉（`dark` / `contrast` / `eye` / `paper`）与偏好持久化。
+   - `src/ui/styles.css`（+193 / -21）：将散落的 `rgba(...)` 全部收敛为 `:root` / `:root[data-theme=...]` 语义变量，补齐 4 套主题配色。
+2. **默认 `dark` 主题弱文字对比度提升**（`12f996c`）
+   - `src/ui/styles.css`：
+     - `--ink-text-muted`: `#7c7467` → `#988e7e`（bg 上 3.88 → 5.54:1，surface 上 3.60 → 5.14:1）
+     - `--ink-text-dim`: `#5e584e` → `#8a8071`（bg 上 2.54 → 4.61:1，surface 上 2.36 → 4.27:1）
+3. **补齐前端 TypeScript 检查**（`12f996c`）
+   - 新增 `tsconfig.ui.json`（覆盖 `src/ui/**/*`，`strict: true`，`noEmit: true`）。
+   - `package.json` 的 `typecheck` 改为 `tsc --noEmit && tsc -p tsconfig.ui.json --noEmit`。
+4. **文档表述修正**（`12f996c`）
+   - `README.md`：第 18 行改为明确说明注册了 `Stop` 钩子（`src/agy/hook-stop.ts`），仅用于写手子智能体纯文本模式的单次落盘回执，非无人自动续跑循环。
+5. **本地 fork 版本号与变更记录**（当前版本）
+   - 5 处版本号统一标记为 `0.11.0-local.1`。
+   - 新增本文件 `LOCAL_CHANGES.md`。
