@@ -10,7 +10,7 @@
     "build": "npm run build:backend && npm run build:ui",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "install:plugin": "node scripts/install-plugin.mjs",
     "update": "git pull && npm install && npm run build && npm run install:plugin"
   },
