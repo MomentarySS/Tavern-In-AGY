@@ -57,6 +57,6 @@ npm run install:plugin
 相对 `0.11.0-local.1` 的定制改动（仅开发工具链，**不改变任何运行时行为**）：
 
 1. **`npm run bump` 版本号一键同步**（`scripts/bump-version.mjs`）：一条命令改齐上述 5 处版本号，改后逐文件回读自验；传当前版本号时幂等跳过。§1 与 §2 的合并流程已同步引用。
-2. **fork 分支接入 CI**：`.github/workflows/ci.yml` 的 `push` 触发分支由 `[main, dev]` 扩为 `[main, dev, "local/**"]`，使 `origin/local/*` 分支的推送也走 typecheck + test + build 全闸门；`pull_request` 触发分支保持不变。
+2. **fork 分支接入 CI**：`.github/workflows/ci.yml` 的 `push` 触发分支由 `[main, dev]` 扩为 `[main, dev, "local/**"]`，并新增 `workflow_dispatch` 手动触发入口，使 `origin/local/*` 分支的推送也走 typecheck + test + build 全闸门、可随时手动重跑；`pull_request` 触发分支保持不变。
 3. **新增 `npm run gate` 汇总闸门**：`package.json` 新增 `gate` = `npm run typecheck && vitest run && npm run build`；本文 §2 的合并上游流程已同步改为单条 `npm run gate` + `npm run install:plugin`。
 4. 版本号 5 处统一标记为 `0.11.0-local.2`。
