@@ -12,7 +12,8 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "install:plugin": "node scripts/install-plugin.mjs",
-    "update": "git pull && npm install && npm run build && npm run install:plugin"
+    "update": "git pull && npm install && npm run build && npm run install:plugin",
+    "gate": "npm run typecheck && vitest run && npm run build"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.77.0",

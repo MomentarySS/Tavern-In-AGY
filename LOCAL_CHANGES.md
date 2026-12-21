@@ -26,9 +26,7 @@ git fetch upstream --tags
 git checkout local/theme-switcher
 git merge upstream/main          # 遇到版本冲突时保留最新上游号 + -local.1
 # 更新上述 5 处版本号为 <新上游号>-local.1
-npm run typecheck
-npx vitest run tests/version-mismatch.test.ts
-npm run build
+npm run gate                     # typecheck（含 UI strict）+ 全量 Vitest（含 version-mismatch）+ 构建
 npm run install:plugin
 ```
 
@@ -53,3 +51,8 @@ npm run install:plugin
 5. **本地 fork 版本号与变更记录**（当前版本）
    - 5 处版本号统一标记为 `0.11.0-local.1`。
    - 新增本文件 `LOCAL_CHANGES.md`。
+
+### 未发版定制（仅开发闸门与 CI，不改变运行时产物，版本号维持 `0.11.0-local.1`）
+
+6. **fork 分支接入 CI**：`.github/workflows/ci.yml` 的 `push` 触发分支由 `[main, dev]` 扩为 `[main, dev, "local/**"]`，使 `origin/local/*` 分支的推送也走 typecheck + test + build 全闸门；`pull_request` 触发分支保持不变。
+7. **新增 `npm run gate` 汇总闸门**：`package.json` 新增 `gate` = `npm run typecheck && vitest run && npm run build`；本文 §2 的合并上游流程已同步改为单条 `npm run gate` + `npm run install:plugin`。
