@@ -527,6 +527,7 @@ interface TavernConfig {
   writerLeaseMaxContextTokens?: number;
   enhancedSubagentAcknowledged?: boolean;
   uiScale?: number;
+  uiTheme?: UiTheme;
   proseFontSize?: number;
   proseLineHeight?: number;
   maxReadingWidth?: number;
@@ -1375,6 +1376,13 @@ export function AppView() {
   const [draftFontSize, setDraftFontSize] = useState<number | null>(null);
   const [draftLineHeight, setDraftLineHeight] = useState<number | null>(null);
   const [uiTheme, setUiTheme] = useState<UiTheme>(readStoredUiTheme);
+  const storedUiTheme = data?.config.uiTheme;
+
+  useEffect(() => {
+    if (storedUiTheme === 'dark' || storedUiTheme === 'contrast' || storedUiTheme === 'eye' || storedUiTheme === 'paper') {
+      setUiTheme((prev) => (prev === storedUiTheme ? prev : storedUiTheme));
+    }
+  }, [storedUiTheme]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -7176,6 +7184,7 @@ export function AppView() {
                       setUiTheme('dark');
                       callTool('story_app_update_config', {
                         uiScale: 100,
+                        uiTheme: 'dark',
                         proseFontSize: 14,
                         proseLineHeight: 1.7,
                         maxReadingWidth: 0,
@@ -7192,7 +7201,11 @@ export function AppView() {
                     aria-label="界面主题"
                     style={{ width: 150 }}
                     value={uiTheme}
-                    onChange={(e) => setUiTheme(e.target.value as UiTheme)}
+                    onChange={(e) => {
+                      const nextTheme = e.target.value as UiTheme;
+                      setUiTheme(nextTheme);
+                      void callTool('story_app_update_config', { uiTheme: nextTheme });
+                    }}
                   >
                     {UI_THEMES.map((item) => (
                       <option key={item.value} value={item.value}>

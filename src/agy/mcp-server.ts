@@ -4093,6 +4093,7 @@ registerAppAction(
       plannerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
       enhancedSubagentAcknowledged: z.boolean().optional(),
       uiScale: z.number().min(80).max(130).optional(),
+      uiTheme: z.enum(['dark', 'contrast', 'eye', 'paper']).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),
       proseLineHeight: z.number().min(1.4).max(2.2).optional(),
       maxReadingWidth: z.number().min(0).max(1400).optional(),

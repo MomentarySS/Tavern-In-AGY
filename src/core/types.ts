@@ -812,6 +812,8 @@ export interface TavernConfig {
   enhancedSubagentAcknowledged?: boolean;
   /** UI visual scale percentage (80 - 130, default 100) */
   uiScale?: number;
+  /** UI color theme persisted in backend config so sandboxed MCP iframes retain it across reloads */
+  uiTheme?: 'dark' | 'contrast' | 'eye' | 'paper';
   /** Narrative prose font size in px (12 - 22, default 14) */
   proseFontSize?: number;
   /** Narrative prose line height (1.4 - 2.2, default 1.7) */
@@ -1305,6 +1307,7 @@ export function createDefaultConfig(): TavernConfig {
     plannerLeaseMaxContextTokens: 100000,
     enhancedSubagentAcknowledged: false,
     uiScale: 100,
+    uiTheme: 'dark',
     proseFontSize: 14,
     proseLineHeight: 1.7,
     maxReadingWidth: 0,
