@@ -32,6 +32,8 @@ interface FloorRendererProps {
   onExportFile?: SandboxExportHandler;
   narrative: string;
   displayNarrative?: string;
+  /** SillyTavern regex placement id: 1 = User Input, 2 = AI Output (default 2). */
+  placement?: 1 | 2;
   messageId: number;
   depth: number;
   regexScripts: RegexScript[];
@@ -91,12 +93,73 @@ function renderProseText(text: string, keyPrefix: string) {
 }
 
 /**
+ * Lazily mounts off-screen historical floor iframes only once they scroll within 400px of the viewport.
+ * Recent floors (`eager === true`, i.e. latest 2 floors) mount immediately on the first frame.
+ * Once mounted, the iframe stays mounted so scrolling back and forth never flickers or re-runs scripts.
+ */
+function useLazyIframeMount(eager: boolean) {
+  const [mounted, setMounted] = useState<boolean>(eager);
+  const placeholderRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (eager && !mounted) {
+      setMounted(true);
+    }
+  }, [eager, mounted]);
+
+  useEffect(() => {
+    if (mounted) return;
+    const el = placeholderRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setMounted(true);
+      return;
+    }
+    let observer: IntersectionObserver | null = null;
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    const attach = () => {
+      if (cancelled) return;
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            setMounted(true);
+            observer?.disconnect();
+          }
+        },
+        { rootMargin: '400px 0px' },
+      );
+      observer.observe(el);
+    };
+    // Wait two frames so initial scroll-to-bottom settles before observing off-screen floors.
+    if (typeof requestAnimationFrame === 'function') {
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(attach);
+      });
+    } else {
+      attach();
+    }
+    return () => {
+      cancelled = true;
+      if (typeof cancelAnimationFrame === 'function') {
+        if (raf1) cancelAnimationFrame(raf1);
+        if (raf2) cancelAnimationFrame(raf2);
+      }
+      observer?.disconnect();
+    };
+  }, [mounted]);
+
+  return { mounted, placeholderRef };
+}
+
+/**
  * Sandboxed inline iframe for HTML+CSS+JS regex widgets
  * (e.g. preset option cards, styled CoT panels, MVU status bars).
  * Strictly isolates CSS & JS per floor, auto-resizes height, bridges `triggerSlash` to side-pane direct chat,
  * and syncs `replaceVariables` / `insertOrAssignVariables` back to MVU state.
  */
 function InlineRegexWidget({
+  eager = true,
   cardContext,
   onApiProxy,
   onHelperControl,
@@ -124,6 +187,7 @@ function InlineRegexWidget({
   onSelectGreeting,
   onMutateMessages,
 }: {
+  eager?: boolean;
   cardContext?: FloorRendererProps['cardContext'];
   onApiProxy?: SandboxApiProxy;
   onHelperControl?: SandboxHelperControlHandler;
@@ -154,8 +218,10 @@ function InlineRegexWidget({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState<number>(120);
   const widgetId = useMemo(() => `w-${Math.random().toString(36).slice(2, 9)}`, []);
+  const { mounted, placeholderRef } = useLazyIframeMount(eager);
 
   useEffect(() => {
+    if (!mounted) return;
     const onMessage = (evt: MessageEvent) => {
       if (evt.source !== iframeRef.current?.contentWindow) return;
       const msg = evt.data;
@@ -240,10 +306,11 @@ function InlineRegexWidget({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting, onMutateMessages, onApiProxy, onHelperControl, onExportFile]);
+  }, [mounted, widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting, onMutateMessages, onApiProxy, onHelperControl, onExportFile]);
 
   // Push live stat updates into the mounted iframe without rebuilding srcDoc
   useEffect(() => {
+    if (!mounted) return;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         { type: 'tavern:statSync', statData },
@@ -252,10 +319,10 @@ function InlineRegexWidget({
     } catch {
       // ignore if iframe not yet ready
     }
-  }, [statData]);
+  }, [mounted, statData]);
 
   useEffect(() => {
-    if (!worldbooks) return;
+    if (!mounted || !worldbooks) return;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         { type: 'tavern:worldbookSync', worldbooks },
@@ -264,31 +331,42 @@ function InlineRegexWidget({
     } catch {
       // ignore
     }
-  }, [worldbooks]);
+  }, [mounted, worldbooks]);
 
   const srcDoc = useMemo(
     () =>
-      buildSandboxedSrcDoc(html, {
-        ...cardContext,
-        widgetId,
-        charName,
-        userName,
-        statData,
-        scopedVariables,
-        currentMessageId: messageId,
-        currentNarrative: rawNarrative,
-        greetings,
-        activeGreetingIndex,
-        storyTurns,
-        worldbooks,
-        worldbookNames,
-        charWorldbookName,
-        regexScripts,
-      }),
+      mounted
+        ? buildSandboxedSrcDoc(html, {
+            ...cardContext,
+            widgetId,
+            charName,
+            userName,
+            statData,
+            scopedVariables,
+            currentMessageId: messageId,
+            currentNarrative: rawNarrative,
+            greetings,
+            activeGreetingIndex,
+            storyTurns,
+            worldbooks,
+            worldbookNames,
+            charWorldbookName,
+            regexScripts,
+          })
+        : '',
     // Intentionally keep statData out of srcDoc deps so live updates flow via postMessage without flickering
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [html, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext],
+    [mounted, html, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext],
   );
+
+  if (!mounted) {
+    return (
+      <div ref={placeholderRef} className="inline-widget-wrap">
+        {title && <div className="inline-widget-label">{title}</div>}
+        <div className="inline-widget-frame" style={{ height }} aria-hidden="true" />
+      </div>
+    );
+  }
 
   return (
     <div className="inline-widget-wrap">
@@ -311,6 +389,7 @@ function InlineRegexWidget({
  * and cleanly fall back to the local `#chat > .mes > .mes_block > .mes_text` stage.
  */
 function SandboxedProseBlock({
+  eager = true,
   cardContext,
   onApiProxy,
   onHelperControl,
@@ -332,6 +411,7 @@ function SandboxedProseBlock({
   onUpdateStatData,
   onSelectGreeting,
 }: {
+  eager?: boolean;
   cardContext?: FloorRendererProps['cardContext'];
   onApiProxy?: SandboxApiProxy;
   onHelperControl?: SandboxHelperControlHandler;
@@ -356,8 +436,10 @@ function SandboxedProseBlock({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState<number>(180);
   const widgetId = useMemo(() => `p-${Math.random().toString(36).slice(2, 9)}`, []);
+  const { mounted, placeholderRef } = useLazyIframeMount(eager);
 
   useEffect(() => {
+    if (!mounted) return;
     const onMessage = (evt: MessageEvent) => {
       if (evt.source !== iframeRef.current?.contentWindow) return;
       const msg = evt.data;
@@ -394,9 +476,10 @@ function SandboxedProseBlock({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onSelectGreeting, onApiProxy, onHelperControl, onExportFile]);
+  }, [mounted, widgetId, onSendMessage, onSetInput, onUpdateStatData, onSelectGreeting, onApiProxy, onHelperControl, onExportFile]);
 
   useEffect(() => {
+    if (!mounted) return;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         { type: 'tavern:statSync', statData },
@@ -405,30 +488,42 @@ function SandboxedProseBlock({
     } catch {
       // ignore if iframe not yet ready
     }
-  }, [statData]);
+  }, [mounted, statData]);
 
   const scriptsKey = useMemo(() => scripts.map((s) => `${s.name}:${s.content.length}`).join('|'), [scripts]);
 
   const srcDoc = useMemo(
     () =>
-      buildProseBeautifierSrcDoc(proseText, scripts, {
-        cardId: cardContext?.cardId,
-        chatSlot: cardContext?.chatSlot,
-        widgetId,
-        charName,
-        userName,
-        statData,
-        scopedVariables,
-        currentMessageId: messageId,
-        currentNarrative: rawNarrative,
-        greetings,
-        activeGreetingIndex,
-        storyTurns,
-        regexScripts,
-      }),
+      mounted
+        ? buildProseBeautifierSrcDoc(proseText, scripts, {
+            cardId: cardContext?.cardId,
+            chatSlot: cardContext?.chatSlot,
+            widgetId,
+            charName,
+            userName,
+            statData,
+            scopedVariables,
+            currentMessageId: messageId,
+            currentNarrative: rawNarrative,
+            greetings,
+            activeGreetingIndex,
+            storyTurns,
+            regexScripts,
+          })
+        : '',
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [proseText, scriptsKey, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext?.cardId, cardContext?.chatSlot],
+    [mounted, proseText, scriptsKey, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext?.cardId, cardContext?.chatSlot],
   );
+
+  if (!mounted) {
+    return (
+      <div
+        ref={placeholderRef}
+        className="story-prose"
+        dangerouslySetInnerHTML={{ __html: proseTextToStMesHtml(proseText, true) }}
+      />
+    );
+  }
 
   return (
     <div className="inline-widget-wrap">
@@ -451,6 +546,7 @@ export function FloorRenderer({
   onExportFile,
   narrative,
   displayNarrative,
+  placement = 2,
   messageId,
   depth,
   regexScripts,
@@ -481,6 +577,9 @@ export function FloorRenderer({
   onMutateMessages,
 }: FloorRendererProps) {
   const { cleanNarrative, resolvedSummary } = useMemo(() => {
+    if (placement === 1) {
+      return { cleanNarrative: narrative, resolvedSummary: '' };
+    }
     const healed = closeDanglingCotTags(narrative);
     const extracted = extractMemorySummary(healed);
     const displayText = enableRegex && displayNarrative !== undefined && displayNarrative !== narrative
@@ -491,7 +590,7 @@ export function FloorRenderer({
       cleanNarrative: cleaned,
       resolvedSummary: (memorySummary && memorySummary.trim()) || extracted.summary || '',
     };
-  }, [narrative, displayNarrative, enableRegex, memorySummary]);
+  }, [narrative, displayNarrative, enableRegex, memorySummary, placement]);
 
   const { segments, readsVariables } = useMemo(() => {
     if (!enableRegex) {
@@ -503,10 +602,10 @@ export function FloorRenderer({
     const afterRegex =
       regexScripts.length > 0
         ? applyRegexScripts(cleanNarrative, regexScripts, {
-            placement: 2,
+            placement,
             target: 'display',
             depth,
-            supplyMissingStatusPlaceholder: messageId > 0,
+            supplyMissingStatusPlaceholder: placement === 2 && messageId > 0,
             macroCtx: {
               char: charName,
               user: userName,
@@ -522,8 +621,12 @@ export function FloorRenderer({
     // 2. Generic post-regex fallback: unwrap prose containers (<content>/<narrative>),
     //    clean unconsumed empty placeholders (<StatusPlaceHolderImpl/>), and handle ANY
     //    unseen custom XML tag not matched by regexes according to unknownTagMode.
-    const afterGenericFallback = foldUnknownCustomTags(afterRegex, unknownTagMode, displayNarrative !== undefined);
-    if (unknownTagMode !== 'keep' && /<[A-Z][\w:-]*\s*\/>/.test(afterRegex) && !/<[A-Z][\w:-]*\s*\/>/.test(afterGenericFallback)) {
+    const afterGenericFallback = foldUnknownCustomTags(
+      afterRegex,
+      placement === 1 ? 'keep' : unknownTagMode,
+      placement === 2 && displayNarrative !== undefined,
+    );
+    if (placement === 2 && unknownTagMode !== 'keep' && /<[A-Z][\w:-]*\s*\/>/.test(afterRegex) && !/<[A-Z][\w:-]*\s*\/>/.test(afterGenericFallback)) {
       const stripped = afterRegex.match(/<[A-Z][\w:-]*\s*\/>/g);
       if (stripped && stripped.length > 0) {
         console.debug('[FloorRenderer] Unconsumed custom placeholder stripped:', stripped.join(', '));
@@ -532,29 +635,32 @@ export function FloorRenderer({
 
     // 3. Deterministic 3-way split (text / static html / CSS+JS sandboxed widget)
     return { segments: splitFloorSegments(afterGenericFallback), readsVariables };
-  }, [cleanNarrative, displayNarrative, messageId, depth, regexScripts, enableRegex, unknownTagMode, charName, userName, statData]);
+  }, [cleanNarrative, displayNarrative, placement, messageId, depth, regexScripts, enableRegex, unknownTagMode, charName, userName, statData]);
+
+  const effectiveBeautifierScripts = placement === 2 ? proseBeautifierScripts : undefined;
 
   useEffect(() => {
     if (allowSandboxIframe && !widgetsReady && (readsVariables || segments.some(seg =>
-      seg.kind === 'widget' || (seg.kind === 'text' && enableRegex && proseBeautifierScripts?.length)))) {
+      seg.kind === 'widget' || (seg.kind === 'text' && enableRegex && effectiveBeautifierScripts?.length)))) {
       onActivateWidgets?.();
     }
-  }, [allowSandboxIframe, widgetsReady, readsVariables, segments, enableRegex, proseBeautifierScripts, onActivateWidgets]);
+  }, [allowSandboxIframe, widgetsReady, readsVariables, segments, enableRegex, effectiveBeautifierScripts, onActivateWidgets]);
 
   return (
     <div className="floor-segments">
       {segments.map((seg, idx) => {
         if (seg.kind === 'text') {
-          if (allowSandboxIframe && widgetsReady && enableRegex && proseBeautifierScripts && proseBeautifierScripts.length > 0) {
+          if (allowSandboxIframe && widgetsReady && enableRegex && effectiveBeautifierScripts && effectiveBeautifierScripts.length > 0) {
             return (
               <SandboxedProseBlock
+                eager={depth < 2}
                 cardContext={cardContext}
                 onApiProxy={onApiProxy}
                 onHelperControl={onHelperControl}
                 onExportFile={onExportFile}
                 key={`prose-${idx}`}
                 proseText={seg.content}
-                scripts={proseBeautifierScripts}
+                scripts={effectiveBeautifierScripts}
                 messageId={messageId}
                 rawNarrative={cleanNarrative}
                 charName={charName}
@@ -592,6 +698,7 @@ export function FloorRenderer({
         if (!widgetsReady) return null;
         return (
           <InlineRegexWidget
+            eager={depth < 2}
             cardContext={cardContext}
             onApiProxy={onApiProxy}
             onHelperControl={onHelperControl}

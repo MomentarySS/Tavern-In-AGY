@@ -7,9 +7,12 @@ import type {
   ImBridgeConfig,
   ImQueuedInboundMessage,
   ImTargetRef,
+  ManagedExtensionInfo,
+  ManagedExtensionUpdateCheck,
   MemoryPluginConfig,
   PromptPaddingConfig,
   RegexScript,
+  RewriteEngineSettings,
   SensitiveWordFilterConfig,
   ScriptInjectedPrompt,
   TavernHelperScript,
@@ -37,6 +40,15 @@ function readStoredUiTheme(): UiTheme {
 }
 import { CharacterCardLibrary } from './CharacterCardLibrary';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
+import { CompanionWebSettings } from './CompanionWebSettings';
+import { CompanionMobileHeader, CompanionMobileToast } from './CompanionMobileChrome';
+import {
+  CompanionAppClient,
+  consumeHashPairCode,
+  getCompanionBootMeta,
+  isCompanionWebMode,
+} from './companion-client';
+import type { CompanionWebConfig, CompanionWebStatusSummary } from '../core/types';
 import {
   PeriodicAnalyzerSettings,
   SharedExecutorSettings,
@@ -54,14 +66,32 @@ import {
   PromptPaddingSettings,
   type PromptPaddingPreviewResult,
 } from './PromptPaddingSettings';
+import { RewriteSettings, type RewriteSummary } from './RewriteSettings';
+import { ManagedExtensionsSettings } from './ManagedExtensionsSettings';
+import {
+  createAutoCardUpdaterBridge,
+  createStApiFetch,
+  executeManagedExtensionModuleGraph,
+  rewriteStInternalModuleScript,
+} from './st-api-proxy';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
-import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
+import {
+  extractWorldInfoDisplayIndex,
+  normalizeWorldInfoSortOrder,
+  readWorldbook,
+  sortWorldInfoItems,
+  WORLD_INFO_SORT_OPTIONS,
+  type NativeWorldInfo,
+  type WorldInfoSortOrder,
+  type WorldbookTarget,
+} from './world-info';
 import { createWorldbookWriteQueue } from './worldbook-write-queue';
 import { stableStringify } from './stable-json';
-import { callAppTool } from './app-rpc';
+import { callAppTool, type AppRpcClient } from './app-rpc';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
+import { applyRegexScripts } from '../core/regex-engine';
 import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
@@ -101,6 +131,241 @@ if (typeof window !== 'undefined') {
   };
 }
 
+const ST_POPUP_TYPE = {
+  TEXT: 1,
+  CONFIRM: 2,
+  INPUT: 3,
+  DISPLAY: 4,
+  CROP: 5,
+} as const;
+
+function hostUuidv4(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (v) => v.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function hostTranslateTag(strings: TemplateStringsArray | string, ...vals: unknown[]): string {
+  return typeof strings === 'string' ? strings : String.raw({ raw: strings }, ...vals);
+}
+
+const ST_ARGUMENT_TYPE = {
+  STRING: 'string',
+  NUMBER: 'number',
+  BOOLEAN: 'boolean',
+  LIST: 'list',
+  RANGE: 'range',
+  SUBCOMMAND: 'subcommand',
+  VARIABLE_NAME: 'variable_name',
+  CLOSURE: 'closure',
+  DICTIONARY: 'dictionary',
+} as const;
+
+interface HostSlashCommandObject {
+  name: string;
+  aliases?: string[];
+  callback?: (namedArgs: Record<string, unknown>, unnamedArgs: unknown) => unknown;
+  helpString?: string;
+  [key: string]: unknown;
+}
+
+function createHostSlashCommandRegistry() {
+  const commands: Record<string, HostSlashCommandObject> = {};
+  const SlashCommand = {
+    fromProps(props: HostSlashCommandObject): HostSlashCommandObject {
+      return { ...props };
+    },
+  };
+  const SlashCommandArgument = {
+    fromProps(props: Record<string, unknown>): Record<string, unknown> {
+      return { ...props };
+    },
+  };
+  const SlashCommandNamedArgument = {
+    fromProps(props: Record<string, unknown>): Record<string, unknown> {
+      return { ...props };
+    },
+  };
+  const addCommandObject = (cmd: HostSlashCommandObject) => {
+    if (!cmd || typeof cmd.name !== 'string' || !cmd.name.trim()) return;
+    commands[cmd.name] = cmd;
+    if (Array.isArray(cmd.aliases)) {
+      for (const alias of cmd.aliases) {
+        if (typeof alias === 'string' && alias.trim()) {
+          commands[alias] = cmd;
+        }
+      }
+    }
+  };
+  const removeCommand = (name: string) => {
+    if (!name || !(name in commands)) return;
+    const target = commands[name];
+    delete commands[name];
+    for (const [k, v] of Object.entries(commands)) {
+      if (v === target) delete commands[k];
+    }
+  };
+  const registerSlashCommand = (
+    name: string,
+    callback: (namedArgs: Record<string, unknown>, unnamedArgs: unknown) => unknown,
+    aliases: string[] = [],
+    helpString = '',
+  ) => {
+    addCommandObject({ name, callback, aliases, helpString });
+  };
+  const SlashCommandParser = {
+    commands,
+    addCommandObject,
+    removeCommand,
+  };
+  return {
+    ARGUMENT_TYPE: ST_ARGUMENT_TYPE,
+    SlashCommand,
+    SlashCommandArgument,
+    SlashCommandNamedArgument,
+    SlashCommandParser,
+    registerSlashCommand,
+  };
+}
+
+function ensureHostDomCompatShims(): void {
+  if (typeof window === 'undefined') return;
+  ensureHostJQuery();
+  type HostJQueryStatic = {
+    fn?: Record<string, unknown>;
+    ajaxTransport?: (
+      dataType: string,
+      handler: (options: {
+        url?: string;
+        type?: string;
+        headers?: Record<string, string>;
+      }) =>
+        | {
+            send: (
+              reqHeaders: Record<string, string>,
+              completeCallback: (
+                status: number,
+                statusText: string,
+                responses?: Record<string, unknown>,
+                headers?: string,
+              ) => void,
+            ) => void;
+            abort: () => void;
+          }
+        | undefined,
+    ) => void;
+    __tavernExtTransportInstalled?: boolean;
+  };
+  const host = window as unknown as {
+    jQuery?: HostJQueryStatic;
+    $?: HostJQueryStatic;
+    toastr?: Record<string, unknown>;
+  };
+  for (const jq of [host.jQuery, host.$]) {
+    if (jq && jq.fn) {
+      for (const pluginName of ['sortable', 'draggable', 'resizable'] as const) {
+        if (typeof jq.fn[pluginName] !== 'function') {
+          jq.fn[pluginName] = function jqueryUiNoop(this: unknown) {
+            return this;
+          };
+        }
+      }
+    }
+    if (jq && typeof jq.ajaxTransport === 'function' && !jq.__tavernExtTransportInstalled) {
+      jq.__tavernExtTransportInstalled = true;
+      jq.ajaxTransport('+script +*', (options) => {
+        const rawUrl = String(options?.url ?? '').trim();
+        const normalized = rawUrl.replace(/^(?:\.\/)+/, '');
+        let isExtAsset = /^\/?scripts\/extensions\//i.test(normalized);
+        if (!isExtAsset) {
+          const fullMatch = /^([a-zA-Z][a-zA-Z\d+\-.]*):\/\/([^/?#]*)(\/[^?#]*)/.exec(normalized);
+          if (fullMatch && /^\/scripts\/extensions\//i.test(fullMatch[3])) {
+            const scheme = fullMatch[1].toLowerCase();
+            const authority = fullMatch[2].toLowerCase();
+            if ((scheme === 'https' || scheme === 'http') && authority === 'tavern.local') {
+              isExtAsset = true;
+            } else {
+              try {
+                const base = new URL(document.baseURI);
+                isExtAsset =
+                  `${scheme}://${authority}` === base.origin.toLowerCase() ||
+                  (`${scheme}:` === base.protocol.toLowerCase() &&
+                    authority === base.host.toLowerCase());
+              } catch {
+                // ignore unparseable document.baseURI
+              }
+            }
+          }
+        }
+        if (!isExtAsset) return undefined;
+
+        let controller: AbortController | null = null;
+        return {
+          send(reqHeaders, complete) {
+            controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            void window
+              .fetch(rawUrl, {
+                method: options.type || 'GET',
+                headers: reqHeaders,
+                signal: controller?.signal,
+              })
+              .then(async (res) => {
+                const text = await res.text();
+                const contentType = res.headers.get('Content-Type') || '';
+                complete(
+                  res.status,
+                  res.statusText || (res.ok ? 'OK' : 'Error'),
+                  { text },
+                  contentType ? `Content-Type: ${contentType}` : '',
+                );
+              })
+              .catch((err) => {
+                if (controller?.signal.aborted) return;
+                complete(
+                  500,
+                  err instanceof Error ? err.message : 'Extension Asset Fetch Error',
+                );
+              });
+          },
+          abort() {
+            controller?.abort();
+          },
+        };
+      });
+    }
+  }
+  if (!host.toastr) {
+    const noopToast = () => undefined;
+    try {
+      Object.defineProperty(host, 'toastr', {
+        value: {
+          info: noopToast,
+          success: noopToast,
+          warning: noopToast,
+          error: noopToast,
+          clear: noopToast,
+          remove: noopToast,
+          options: {},
+        },
+        writable: true,
+        configurable: true,
+      });
+    } catch {
+      // ignore if non-configurable
+    }
+  }
+}
+
 const ST_COMPAT_IMAGE_RE =
   /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)|<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi;
 
@@ -124,6 +389,7 @@ interface EmbeddedLoreEntrySummary {
   constant: boolean;
   enabled: boolean;
   order: number;
+  displayIndex?: number;
 }
 
 interface HelperScriptSummary extends Pick<TavernHelperScript, 'id' | 'button'> {
@@ -272,7 +538,10 @@ interface TavernConfig {
   memoryPlugin?: MemoryPluginConfig;
   sensitiveWordFilter?: SensitiveWordFilterConfig;
   promptPadding?: PromptPaddingConfig;
+  rewriteEngine?: RewriteEngineSettings;
   imBridge?: ImBridgeConfig;
+  companionWeb?: CompanionWebConfig;
+  lorebookSettings?: Record<string, unknown>;
 }
 
 interface BootstrapData {
@@ -280,6 +549,7 @@ interface BootstrapData {
   chatVariables?: Record<string, unknown>;
   statBeforePreview?: Record<string, unknown>;
   panelPreview?: true;
+  rpRelayToken?: string;
   addedResourceOrigins?: string[];
   config: TavernConfig;
   cards: CardSummary[];
@@ -298,8 +568,14 @@ interface BootstrapData {
   globalHelperScripts?: Array<HelperScriptSummary & { id: string; contentHash: string }>;
   activeDisplayRegexScripts?: RegexScript[];
   imBridgeStatus?: ImBridgeStatusSummary;
+  companionWebStatus?: CompanionWebStatusSummary;
   analyzerStatus?: AnalyzerStatusSummary;
   tableDbStatus?: TableDatabaseStatusSummary;
+  rewriteSummary?: RewriteSummary;
+  managedExtensions?: ManagedExtensionInfo[];
+  globalWorldbookNames?: string[];
+  chatWorldbookName?: string | null;
+  lorebookSettings?: Record<string, unknown>;
   dataDir: string;
   versionInfo?: {
     runtimeVersion: string;
@@ -307,7 +583,182 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.11.0-local.2';
+const UI_VERSION = '0.14.5-local.1';
+
+export const UPLOAD_CHUNK_SIZE = 64 * 1024;
+export const UPLOAD_CHUNK_CONCURRENCY = 4;
+export const MAX_UPLOAD_TOTAL_BYTES = 384 * 1024 * 1024;
+export const CHAT_HISTORY_IMPORT_TIMEOUT_MS = 600_000;
+
+function computeUtf8ByteLengthZeroCopy(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+        continue;
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function normalizeAppToolTimeout(timeout?: number): { timeout: number } | undefined {
+  return typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0
+    ? { timeout }
+    : undefined;
+}
+
+export function resolveImportedChatTurnCount(
+  ok: Pick<BootstrapData, 'activeChatSlot' | 'chatSlots' | 'storyTurns'>,
+): number {
+  const activeSlotId = ok.activeChatSlot || 'default';
+  const activeSlot = ok.chatSlots?.find((slot) => slot.slotId === activeSlotId);
+  return activeSlot?.turnCount ?? ok.storyTurns?.length ?? 0;
+}
+
+/**
+ * Splits a string into UTF-16 index ranges of at most `chunkSize` code units without
+ * splitting valid UTF-16 surrogate pairs across chunk boundaries (which would otherwise be
+ * corrupted to U+FFFD by UTF-8 JSON intermediaries such as Go's `encoding/json`).
+ */
+export function buildUploadChunkRanges(
+  text: string,
+  chunkSize = UPLOAD_CHUNK_SIZE,
+): Array<[number, number]> {
+  const safeSize = Math.max(1, Math.floor(chunkSize));
+  const ranges: Array<[number, number]> = [];
+  for (let offset = 0; offset < text.length; ) {
+    let end = Math.min(offset + safeSize, text.length);
+    if (end - offset > 1 && end < text.length) {
+      const lastCode = text.charCodeAt(end - 1);
+      const nextCode = text.charCodeAt(end);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        end -= 1;
+      }
+    }
+    ranges.push([offset, end]);
+    offset = end;
+  }
+  return ranges;
+}
+
+export async function stageUploadTextWithApp(
+  app: AppRpcClient,
+  text: string,
+  label: string,
+  onStatus: (msg: string) => void,
+  opts?: { chunkSize?: number; concurrency?: number; uploadId?: string; maxBytes?: number },
+): Promise<{ jsonText?: string; uploadId?: string } | null> {
+  const maxBytes = opts?.maxBytes ?? MAX_UPLOAD_TOTAL_BYTES;
+  if (typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0) {
+    // Fast-path: UTF-8 byte length is always in [text.length, text.length * 3], so only
+    // scan when the file could actually exceed `maxBytes` (zero extra buffer allocation).
+    const exceeds =
+      text.length > maxBytes ||
+      (text.length * 3 > maxBytes && computeUtf8ByteLengthZeroCopy(text) > maxBytes);
+    if (exceeds) {
+      const limitMiB = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+      onStatus(`上传失败: ${label}超过 ${limitMiB} MiB 安全上限，请拆分后再导入`);
+      return null;
+    }
+  }
+  const chunkSize = Math.max(1, Math.floor(opts?.chunkSize ?? UPLOAD_CHUNK_SIZE));
+  if (text.length <= chunkSize) {
+    return { jsonText: text };
+  }
+  const ranges = buildUploadChunkRanges(text, chunkSize);
+  const totalChunks = ranges.length;
+  const uploadId =
+    opts?.uploadId ?? `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const concurrency = Math.max(
+    1,
+    Math.min(Math.floor(opts?.concurrency ?? UPLOAD_CHUNK_CONCURRENCY), totalChunks),
+  );
+  let nextIndex = 0;
+  let completedChunks = 0;
+  let failureMessage: string | null = null;
+  // Track only currently in-flight chunk controllers: MCP SDK's Protocol.request never removes
+  // abort listeners on completion, so sharing a single AbortController across thousands of chunks
+  // leaks every chunk closure and blasts spurious `notifications/cancelled` frames on error.
+  const inFlightControllers = new Set<AbortController>();
+
+  const abortInFlight = () => {
+    for (const controller of inFlightControllers) {
+      controller.abort();
+    }
+    inFlightControllers.clear();
+  };
+
+  onStatus(`正在分片上传${label} (0/${totalChunks})...`);
+
+  const uploadWorker = async (): Promise<void> => {
+    while (!failureMessage) {
+      const chunkIndex = nextIndex++;
+      if (chunkIndex >= totalChunks) return;
+      const [start, end] = ranges[chunkIndex];
+      const slice = text.slice(start, end);
+      const chunkController = new AbortController();
+      inFlightControllers.add(chunkController);
+      try {
+        const res = await callAppTool(
+          app,
+          'story_app_upload_chunk',
+          {
+            uploadId,
+            chunkIndex,
+            totalChunks,
+            data: slice,
+          },
+          { signal: chunkController.signal },
+        );
+        inFlightControllers.delete(chunkController);
+        if (res?.isError) {
+          const errText =
+            (res.content ?? [])
+              .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+              .filter(Boolean)
+              .join(' ') || '分片上传失败';
+          if (!failureMessage) {
+            failureMessage = `上传失败: ${errText}`;
+            abortInFlight();
+          }
+          return;
+        }
+        completedChunks += 1;
+        if (!failureMessage) {
+          onStatus(`正在分片上传${label} (${completedChunks}/${totalChunks})...`);
+        }
+      } catch (err) {
+        inFlightControllers.delete(chunkController);
+        if (!failureMessage) {
+          failureMessage = `分片上传失败 (${chunkIndex + 1}/${totalChunks}): ${String(err)}`;
+          abortInFlight();
+        }
+        return;
+      } finally {
+        inFlightControllers.delete(chunkController);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => uploadWorker()));
+  if (failureMessage) {
+    onStatus(failureMessage);
+    return null;
+  }
+  return { uploadId };
+}
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -334,7 +785,122 @@ const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
 const scopedOversizeWarned = new Set<string>();
 
 export function AppView() {
-  const appRef = useRef<App | null>(null);
+  const companionMode = isCompanionWebMode();
+  const appRef = useRef<App | CompanionAppClient | null>(null);
+  const [companionDesktopOnline, setCompanionDesktopOnline] = useState<boolean>(
+    () => getCompanionBootMeta()?.desktopRelayOnline ?? true,
+  );
+  const [companionNeedsPair, setCompanionNeedsPair] = useState<boolean>(false);
+  const [companionPairError, setCompanionPairError] = useState<string>('');
+  const [companionPairDraft, setCompanionPairDraft] = useState<string>('');
+  const [companionPairingBusy, setCompanionPairingBusy] = useState<boolean>(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState<boolean>(false);
+  const [loadedManagedExtIds, setLoadedManagedExtIds] = useState<string[]>([]);
+  const [managedExtErrors, setManagedExtErrors] = useState<Record<string, string>>({});
+  const [managedExtUpdateChecks, setManagedExtUpdateChecks] = useState<
+    Record<string, ManagedExtensionUpdateCheck>
+  >({});
+  const managedExtLoadedRef = useRef<Set<string>>(new Set());
+  const managedExtLoadingRef = useRef<Set<string>>(new Set());
+  const managedExtAttemptedRef = useRef<Set<string>>(new Set());
+  const managedExtGraphCleanupsRef = useRef<Map<string, () => void>>(new Map());
+  const managedExtMountedRef = useRef(true);
+  const hostMountEnabledRef = useRef(false);
+  const disposeManagedExtGraphs = useCallback((extId?: string) => {
+    if (!extId) {
+      for (const cleanup of managedExtGraphCleanupsRef.current.values()) {
+        try {
+          cleanup();
+        } catch {
+          // ignore
+        }
+      }
+      managedExtGraphCleanupsRef.current.clear();
+      return;
+    }
+    const cleanup = managedExtGraphCleanupsRef.current.get(extId);
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch {
+        // ignore
+      }
+      managedExtGraphCleanupsRef.current.delete(extId);
+    }
+  }, []);
+  const removeManagedExtStyleTags = useCallback((extId?: string) => {
+    if (typeof document === 'undefined') return;
+    const styles = document.head.querySelectorAll<HTMLStyleElement>(
+      'style[data-tavern-managed-ext]',
+    );
+    styles.forEach((el) => {
+      if (!extId || el.dataset.tavernManagedExt === extId) {
+        el.remove();
+      }
+    });
+  }, []);
+  useEffect(() => {
+    managedExtMountedRef.current = true;
+    return () => {
+      managedExtMountedRef.current = false;
+      disposeManagedExtGraphs();
+      removeManagedExtStyleTags();
+    };
+  }, [disposeManagedExtGraphs, removeManagedExtStyleTags]);
+  const clearManagedExtAttempted = useCallback((extId?: string) => {
+    if (!extId) {
+      managedExtAttemptedRef.current.clear();
+      return;
+    }
+    const prefix = `${extId}:`;
+    for (const key of Array.from(managedExtAttemptedRef.current)) {
+      if (key.startsWith(prefix)) {
+        managedExtAttemptedRef.current.delete(key);
+      }
+    }
+  }, []);
+  const extensionSettingsRef = useRef<Record<string, unknown>>({
+    regex: [],
+    regexBinding: {},
+    variables: { global: {} },
+  });
+  const extSettingsHydratedRef = useRef<boolean>(false);
+  const extSettingsReadyRef = useRef<boolean>(false);
+  const extSettingsDirtyBeforeReadyRef = useRef<boolean>(false);
+  const extSettingsSaveTimerRef = useRef<number | null>(null);
+  const companionPendingIdRef = useRef<string | null>(null);
+  const paneIdRef = useRef<string>(
+    (() => {
+      const key = 'tavern:relay-pane-id';
+      try {
+        const existing = window.sessionStorage?.getItem(key)?.trim();
+        if (existing) return existing;
+      } catch {
+        // sessionStorage may be blocked in strict sandboxed frames
+      }
+      const created =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `pane-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      try {
+        window.sessionStorage?.setItem(key, created);
+      } catch {
+        // ignore storage errors
+      }
+      return created;
+    })(),
+  );
+  const rpRelayTokenRef = useRef<string | null>(
+    (() => {
+      try {
+        return window.sessionStorage?.getItem('tavern:rp-relay-token')?.trim() || null;
+      } catch {
+        return null;
+      }
+    })(),
+  );
+  const [relayAuthorized, setRelayAuthorized] = useState<boolean | null>(null);
+  const [relayTokenEpoch, setRelayTokenEpoch] = useState<number>(0);
   const floorStatCacheRef = useRef<Map<string, Map<string, Record<string, unknown>>>>(new Map());
   const scopedVarsRef = useRef<SandboxScopedVariables>({
     chat: {},
@@ -368,6 +934,12 @@ export function AppView() {
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
+  const [extMenuOpen, setExtMenuOpen] = useState(false);
+  const [extMenuHasItems, setExtMenuHasItems] = useState(false);
+  const extMenuRef = useRef<HTMLDivElement | null>(null);
+  const slashRegistry = useMemo(createHostSlashCommandRegistry, []);
+  const latestDataForProxyRef = useRef<BootstrapData | null>(null);
+  latestDataForProxyRef.current = data;
   const [tab, setTab] = useState<TabKey>('chat');
   const [cardLibraryEpoch, setCardLibraryEpoch] = useState(0);
   const [cardAvatarRefresh, setCardAvatarRefresh] = useState(0);
@@ -397,7 +969,7 @@ export function AppView() {
     return work;
   }, []);
   const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
-  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'connect'>('overview');
+  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'extensions' | 'connect'>('overview');
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
     const app = appRef.current;
@@ -467,12 +1039,36 @@ export function AppView() {
     scope: string; time: string; status?: number; excerpt: string;
   } | null>(null);
   const eventSource = useMemo(createContextEventSource, []);
-  const completionSettingsRef = useRef<Record<string, unknown>>({});
+  const completionSettingsPresetIdRef = useRef<string | null | undefined>(undefined);
+  const completionSettingsRef = useRef<Record<string, unknown>>({
+    preset_settings_openai: 'Default',
+    prompts: [],
+    prompt_order: [
+      { character_id: 100000, order: [] },
+      { character_id: 100001, order: [] },
+    ],
+    extensions: { regex_scripts: [] },
+  });
   const toolRegistry = useMemo(() => createFunctionToolRegistry(() => completionSettingsRef.current), []);
   const worldbookCacheRef = useRef(new Map<string, Promise<unknown>>());
   const handleButtonsSync = useCallback((id: string, buttons: TavernHelperScriptButton[]) => {
     setButtonOverrides(previous => new Map(previous).set(id, buttons));
   }, []);
+  const [worldInfoSortOrder, setWorldInfoSortOrder] = useState<WorldInfoSortOrder>(() => {
+    try {
+      return normalizeWorldInfoSortOrder(window.localStorage.getItem('tavern:worldInfoSortOrder'));
+    } catch {
+      return 'default';
+    }
+  });
+  const [scriptWorldInfoSort, setScriptWorldInfoSort] = useState<{ value?: string; disabled?: boolean } | null>(null);
+  const handleWorldInfoSortSync = useCallback((sync: { value?: string; disabled?: boolean } | null) => {
+    setScriptWorldInfoSort(sync);
+  }, []);
+  const effectiveWorldInfoSortOrder = scriptWorldInfoSort?.value
+    ? normalizeWorldInfoSortOrder(scriptWorldInfoSort.value)
+    : worldInfoSortOrder;
+  const worldInfoSortLocked = Boolean(scriptWorldInfoSort?.disabled);
   const handleApiProxy = useCallback<SandboxApiProxy>(async (mode, payload, signal) => {
     const sequence = mode === 'generate' ? ++generationSequence.current : undefined;
     if (sequence !== undefined) setGenerationReceipt(null);
@@ -483,7 +1079,7 @@ export function AppView() {
             appRef.current,
             'story_app_proxy_chat_api',
             { mode, payload },
-            { timeout: mode === 'generate' ? 185_000 : 35_000, signal },
+            { timeout: mode === 'generate' ? 185_000 : (mode === 'embeddings' || mode === 'rerank' ? 65_000 : 35_000), signal },
           )
         : undefined;
       const value = result?.structuredContent as SandboxProxyResult | undefined;
@@ -505,20 +1101,52 @@ export function AppView() {
     return response;
   }, [proxyScope]);
 
-  const handleHelperControl = useCallback<SandboxHelperControlHandler>(async ({ op, payload }) => {
-    const app = appRef.current;
-    if (!app) return { ok: false, error: '侧栏尚未连接后端服务' };
+  const PRESET_FULL_CACHE_TTL_MS = 5_000;
+  const presetFullCacheRef = useRef<Map<string, { data: Record<string, unknown>; expiresAt: number }>>(new Map());
+  const presetFullInFlightRef = useRef<Map<string, Promise<Record<string, unknown> | null>>>(new Map());
+  const presetCacheEpochRef = useRef<number>(0);
+  const invalidatePresetFullCache = useCallback(() => {
+    presetCacheEpochRef.current += 1;
+    presetFullCacheRef.current.clear();
+    presetFullInFlightRef.current.clear();
+  }, []);
+  useEffect(() => {
+    invalidatePresetFullCache();
+  }, [data?.config.activePresetId, invalidatePresetFullCache]);
 
-    const scheduleBootstrapSync = () => {
-      void callAppTool(app, 'story_app_bootstrap', {})
+  const BOOTSTRAP_SYNC_DEBOUNCE_MS = 250;
+  const bootstrapSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (bootstrapSyncTimerRef.current !== null) {
+        clearTimeout(bootstrapSyncTimerRef.current);
+        bootstrapSyncTimerRef.current = null;
+      }
+    };
+  }, []);
+  const scheduleBootstrapSync = useCallback(() => {
+    if (bootstrapSyncTimerRef.current !== null) {
+      clearTimeout(bootstrapSyncTimerRef.current);
+    }
+    bootstrapSyncTimerRef.current = setTimeout(() => {
+      bootstrapSyncTimerRef.current = null;
+      const currentApp = appRef.current;
+      if (!currentApp) return;
+      void callAppTool(currentApp, 'story_app_bootstrap', {})
         .then((res) => {
+          if (appRef.current !== currentApp) return;
           const next = res?.structuredContent as BootstrapData | undefined;
           if (!res?.isError && next && next.config) {
             setData((prev) => (prev ? { ...prev, ...next } : next));
           }
         })
         .catch(() => {});
-    };
+    }, BOOTSTRAP_SYNC_DEBOUNCE_MS);
+  }, []);
+
+  const handleHelperControl = useCallback<SandboxHelperControlHandler>(async ({ op, payload }) => {
+    const app = appRef.current;
+    if (!app) return { ok: false, error: '侧栏尚未连接后端服务' };
 
     try {
       if (op === 'regexGet') {
@@ -530,12 +1158,14 @@ export function AppView() {
         return res?.isError ? { ok: false, error: '读取正则失败' } : { ok: true, data: sc };
       }
       if (op === 'regexReplace') {
+        if (payload.scope === 'preset') invalidatePresetFullCache();
         const res = await callAppTool(app, 'story_app_replace_regexes', {
           scope: payload.scope,
           targetName: typeof payload.targetName === 'string' ? payload.targetName : undefined,
           regexes: Array.isArray(payload.regexes) ? payload.regexes : [],
           receiptOnly: true,
         });
+        if (payload.scope === 'preset') invalidatePresetFullCache();
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '保存正则失败' };
         if (sc.changed) scheduleBootstrapSync();
@@ -570,48 +1200,129 @@ export function AppView() {
         scheduleBootstrapSync();
         return { ok: true, data: sc };
       }
-      if (op === 'presetGet') {
-        const res = await callAppTool(app, 'story_app_get_preset_full', {
-          name: String(payload.name ?? 'in_use'),
+      if (op === 'worldbookGlobalRebind') {
+        const res = await callAppTool(app, 'story_app_rebind_global_worldbooks', {
+          names: Array.isArray(payload.names) ? payload.names.map(String) : [],
         });
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
-        return res?.isError ? { ok: false, error: '读取预设失败' } : { ok: true, data: sc };
+        if (res?.isError) return { ok: false, error: '重绑全局世界书失败' };
+        scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'worldbookChatGet' || op === 'worldbookChatRebind' || op === 'worldbookChatGetOrCreate') {
+        const action = op === 'worldbookChatGet' ? 'get' : op === 'worldbookChatRebind' ? 'rebind' : 'getOrCreate';
+        const res = await callAppTool(app, 'story_app_chat_worldbook', {
+          action,
+          name: payload.name === null ? null : (typeof payload.name === 'string' ? payload.name : undefined),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '操作对话世界书失败' };
+        if (action !== 'get') scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'lorebookSettingsSet') {
+        const res = await callAppTool(app, 'story_app_set_lorebook_settings', {
+          settings: payload.settings && typeof payload.settings === 'object' ? (payload.settings as Record<string, unknown>) : {},
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '保存世界书设置失败' };
+        return { ok: true, data: sc };
+      }
+      if (op === 'switchCharacter') {
+        const res = await callAppTool(app, 'story_app_switch_character_by_name', {
+          name: String(payload.name ?? ''),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError || !sc.ok) return { ok: false, error: String(sc.error || '切换角色失败') };
+        scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'saveChat') {
+        scheduleBootstrapSync();
+        return { ok: true, data: { ok: true } };
+      }
+      if (op === 'presetGet') {
+        const reqName = String(payload.name ?? 'in_use');
+        const curActiveId = latestDataForProxyRef.current?.config.activePresetId ?? '';
+        const cacheKey = `${curActiveId}\0${reqName}`;
+        const now = Date.now();
+        const cached = presetFullCacheRef.current.get(cacheKey);
+        if (cached) {
+          if (cached.expiresAt > now) {
+            return { ok: true, data: cached.data };
+          }
+          presetFullCacheRef.current.delete(cacheKey);
+        }
+        let inflight = presetFullInFlightRef.current.get(cacheKey);
+        if (!inflight) {
+          const startEpoch = presetCacheEpochRef.current;
+          inflight = callAppTool(app, 'story_app_get_preset_full', {
+            name: reqName,
+          })
+            .then((res) => {
+              if (res?.isError) return null;
+              const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+              if (presetCacheEpochRef.current === startEpoch) {
+                presetFullCacheRef.current.set(cacheKey, {
+                  data: sc,
+                  expiresAt: Date.now() + PRESET_FULL_CACHE_TTL_MS,
+                });
+              }
+              return sc;
+            })
+            .finally(() => {
+              if (presetFullInFlightRef.current.get(cacheKey) === inflight) {
+                presetFullInFlightRef.current.delete(cacheKey);
+              }
+            });
+          presetFullInFlightRef.current.set(cacheKey, inflight);
+        }
+        const sc = await inflight;
+        return sc ? { ok: true, data: sc } : { ok: false, error: '读取预设失败' };
       }
       if (op === 'presetReplace') {
+        invalidatePresetFullCache();
         const res = await callAppTool(app, 'story_app_replace_preset', {
           name: String(payload.name ?? 'in_use'),
           preset: payload.preset && typeof payload.preset === 'object' ? payload.preset : {},
           createIfMissing: Boolean(payload.createIfMissing),
           receiptOnly: true,
         });
+        invalidatePresetFullCache();
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '保存预设失败' };
         if (sc.changed) scheduleBootstrapSync();
         return { ok: true, data: sc };
       }
       if (op === 'presetLoad') {
+        invalidatePresetFullCache();
         const res = await callAppTool(app, 'story_app_load_preset_by_name', {
           name: String(payload.name ?? ''),
         });
+        invalidatePresetFullCache();
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '切换预设失败' };
         scheduleBootstrapSync();
         return { ok: true, data: { ok: true, name: String(payload.name ?? ''), ...sc } };
       }
       if (op === 'presetDelete') {
+        invalidatePresetFullCache();
         const res = await callAppTool(app, 'story_app_delete_preset_by_name', {
           name: String(payload.name ?? ''),
         });
+        invalidatePresetFullCache();
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '删除预设失败' };
         scheduleBootstrapSync();
         return { ok: true, data: { ok: true, ...sc } };
       }
       if (op === 'presetRename') {
+        invalidatePresetFullCache();
         const res = await callAppTool(app, 'story_app_rename_preset', {
           oldName: String(payload.oldName ?? ''),
           newName: String(payload.newName ?? ''),
         });
+        invalidatePresetFullCache();
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '重命名预设失败' };
         scheduleBootstrapSync();
@@ -621,7 +1332,7 @@ export function AppView() {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-  }, []);
+  }, [invalidatePresetFullCache, scheduleBootstrapSync]);
   const handleExportFile = useCallback<SandboxExportHandler>(async (payload) => {
     const app = appRef.current;
     if (!app) return;
@@ -644,7 +1355,7 @@ export function AppView() {
     }
   }, []);
   const [mvuSchemaCount, setMvuSchemaCount] = useState<number>(0);
-  const [scriptErrors, setScriptErrors] = useState<Array<{ scriptName: string; message: string; at: string }>>([]);
+  const [scriptErrors, setScriptErrors] = useState<Array<{ scriptName: string; message: string; detail?: string; at: string }>>([]);
   const [jumpingGreeting, setJumpingGreeting] = useState<boolean>(false);
   const [jumpGreetingInput, setJumpGreetingInput] = useState<string>('');
   const [pendingRegexImport, setPendingRegexImport] = useState<PendingRegexImport | null>(null);
@@ -688,6 +1399,116 @@ export function AppView() {
   const [dismissedVersionWarning, setDismissedVersionWarning] = useState<boolean>(false);
 
   useEffect(() => {
+    if (companionMode) {
+      const client = new CompanionAppClient();
+      appRef.current = client;
+      setHostCanMessage(true);
+      client.onAuthLost = (reason) => {
+        if (appRef.current !== client) return;
+        setData(null);
+        setPendingSend(null);
+        companionPendingIdRef.current = null;
+        setCompanionPairError(reason ?? '');
+        setCompanionNeedsPair(true);
+      };
+      client.onRemoteEvent = (ev) => {
+        if (appRef.current !== client) return;
+        if (typeof ev.desktopRelayOnline === 'boolean') {
+          setCompanionDesktopOnline(ev.desktopRelayOnline);
+        }
+        if (ev.type === 'send_failed') {
+          const prevText = imPendingRef.current;
+          companionPendingIdRef.current = null;
+          setPendingSend(null);
+          if (prevText && !composerTextRef.current.trim()) {
+            composerTextRef.current = prevText;
+            setComposerText(prevText);
+          }
+          setStatusMsg(ev.error || '电脑端未能发起本轮演绎，原内容已放回输入框。');
+          return;
+        }
+        if (ev.type === 'revision') {
+          void callAppTool(client, 'story_app_bootstrap', {})
+            .then((res) => {
+              if (appRef.current !== client) return;
+              const sc = res?.structuredContent as BootstrapData | undefined;
+              if (sc && sc.config) {
+                setData((prev) => ({
+                  ...sc,
+                  activeDisplayRegexScripts: sc.activeDisplayRegexScripts ?? prev?.activeDisplayRegexScripts,
+                  cards: sc.cards.map((c) => {
+                    const old = prev?.cards.find((x) => x.id === c.id);
+                    return {
+                      ...c,
+                      avatarDataUrl: c.avatarDataUrl ?? (c.id === sc.config.activeCardId ? old?.avatarDataUrl : undefined),
+                      embeddedLorebookEntries: c.embeddedLorebookEntries ?? old?.embeddedLorebookEntries,
+                    };
+                  }),
+                }));
+                const latestTurn = sc.storyTurns?.[sc.storyTurns.length - 1];
+                const latestId = latestTurn?.turnId ?? null;
+                if (imPendingRef.current) {
+                  if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
+                    companionPendingIdRef.current = null;
+                    setPendingSend(null);
+                    setStatusMsg(`已同步第 #${latestTurn.index} 楼与最新状态`);
+                  } else if (!latestId && pendingBaseLastTurnIdRef.current) {
+                    // Switched to an empty slot or cleared history on desktop
+                    companionPendingIdRef.current = null;
+                    setPendingSend(null);
+                  }
+                }
+              }
+            })
+            .catch(() => undefined);
+        }
+      };
+
+      const startAuthenticated = async () => {
+        if (appRef.current !== client) return;
+        setCompanionNeedsPair(false);
+        setCompanionPairError('');
+        await client.connect();
+        if (appRef.current !== client) return;
+        await callTool('story_app_bootstrap', {});
+        if (appRef.current === client) setStatusMsg('已连接电脑 · 端到端加密');
+      };
+
+      const hashCode = consumeHashPairCode();
+      if (hashCode) {
+        setStatusMsg('正在通过加密通道完成配对...');
+        void client
+          .pairWithCode(hashCode)
+          .then(async (res) => {
+            if (appRef.current !== client) return;
+            if (!res.ok) {
+              setCompanionPairError(res.error ?? '扫码配对失败，请核对配对密钥');
+              setCompanionNeedsPair(true);
+              return;
+            }
+            if (typeof res.desktopRelayOnline === 'boolean') {
+              setCompanionDesktopOnline(res.desktopRelayOnline);
+            }
+            await startAuthenticated();
+          })
+          .catch((err) => {
+            if (appRef.current !== client) return;
+            setCompanionPairError(`配对失败: ${String(err)}`);
+            setCompanionNeedsPair(true);
+          });
+      } else if (client.hasReadyCredentials()) {
+        void startAuthenticated().catch((err) => {
+          if (appRef.current === client) setStatusMsg(`连接失败: ${String(err)}`);
+        });
+      } else {
+        setCompanionNeedsPair(true);
+      }
+      return () => {
+        if (appRef.current === client) appRef.current = null;
+        void client.close().catch(() => {});
+      };
+    }
+
     const app = new App({ name: 'TavernInAGY', version: UI_VERSION }, {}, { autoResize: false });
     appRef.current = app;
     let lastRequestedHeight: number | undefined;
@@ -745,6 +1566,18 @@ export function AppView() {
       }
 
       if ('config' in sc && sc.config) {
+        if (typeof sc.rpRelayToken === 'string' && sc.rpRelayToken.trim()) {
+          const nextToken = sc.rpRelayToken.trim();
+          if (rpRelayTokenRef.current !== nextToken) {
+            rpRelayTokenRef.current = nextToken;
+            try {
+              window.sessionStorage?.setItem('tavern:rp-relay-token', nextToken);
+            } catch {
+              // ignore storage errors
+            }
+            setRelayTokenEpoch((n) => n + 1);
+          }
+        }
         // Older story_open_panel results omit display regexes as well as the transcript.
         // A launch notification may be delivered again after the full bootstrap.
         if (sc.panelPreview || (sc.activeDisplayRegexScripts === undefined && sc.storyTurns?.length === 0)) {
@@ -817,7 +1650,7 @@ export function AppView() {
   }, [composerText]);
 
   useEffect(() => {
-    ensureHostJQuery();
+    ensureHostDomCompatShims();
   }, []);
 
   useEffect(() => {
@@ -849,12 +1682,43 @@ export function AppView() {
     return () => { historyRequest.current = null; };
   }, [data?.storyTurns, data?.config.activeCardId, data?.activeChatSlot, data?.config.visibleFloorLimit]);
 
-  // Auto-scroll to bottom when new turns arrive or user sends a message
-  useEffect(() => {
-    if (tab === 'chat') {
+  // Auto-scroll to bottom: jump immediately on first load / tab switch so off-screen lazy iframes
+  // above the viewport are never swept by a long smooth scroll; smooth-scroll only for live turns.
+  const prevChatScrollRef = useRef<{ tab: typeof tab; lastTurnId?: string; pendingSend: boolean; hadData: boolean }>({
+    tab,
+    lastTurnId: undefined,
+    pendingSend: false,
+    hadData: false,
+  });
+  const latestTurnIdForScroll = data?.storyTurns?.[data.storyTurns.length - 1]?.turnId;
+  const hasRealChatData = Boolean(data && !data.panelPreview);
+  useLayoutEffect(() => {
+    const prev = prevChatScrollRef.current;
+    const isInitialOrTabEnter =
+      tab === 'chat' &&
+      hasRealChatData &&
+      (!prev.hadData || prev.tab !== 'chat');
+    const isPendingSendNow = Boolean(pendingSend);
+    const isLiveTurnUpdate =
+      tab === 'chat' &&
+      hasRealChatData &&
+      prev.hadData &&
+      prev.tab === 'chat' &&
+      (latestTurnIdForScroll !== prev.lastTurnId || (isPendingSendNow && !prev.pendingSend));
+
+    prevChatScrollRef.current = {
+      tab,
+      lastTurnId: latestTurnIdForScroll,
+      pendingSend: isPendingSendNow,
+      hadData: hasRealChatData,
+    };
+
+    if (isInitialOrTabEnter) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    } else if (isLiveTurnUpdate) {
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [data?.storyTurns?.[data.storyTurns.length - 1]?.turnId, pendingSend, tab]);
+  }, [latestTurnIdForScroll, pendingSend, tab, hasRealChatData]);
 
   // Adaptive auto-poll while waiting for a reply (2.5s for first 3 min, then 5s up to 20 min)
   useEffect(() => {
@@ -912,13 +1776,14 @@ export function AppView() {
   // Sidebar Relay loop: refreshes relay heartbeat and receives queued external IM inbound messages
   // whenever Sidecar is offline (in 'auto' or 'relay' inbound mode).
   const imRelayActive = Boolean(
-    data?.config.imBridge?.enabled &&
+    !companionMode &&
+      data?.config.imBridge?.enabled &&
       data.config.imBridge.inboundEnabled &&
       (data.config.imBridge.inboundMode === 'auto' || data.config.imBridge.inboundMode === 'relay') &&
       canMessage,
   );
   const sendTextToChatRef = useRef<
-    ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef }) => Promise<void>) | null
+    ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string }) => Promise<void>) | null
   >(null);
 
   const imPendingRef = useRef(pendingSend);
@@ -934,11 +1799,22 @@ export function AppView() {
       if (app && !sendingRef.current) {
         try {
           // While a local turn is pending keep our heartbeat without taking off the queue.
-          const res = await callAppTool(app, 'story_app_im_poll_inbox', { takeMessage: !imPendingRef.current });
+          const res = await callAppTool(app, 'story_app_im_poll_inbox', {
+            takeMessage: !imPendingRef.current,
+            paneId: paneIdRef.current,
+            ...(rpRelayTokenRef.current ? { rpRelayToken: rpRelayTokenRef.current } : {}),
+          });
           const sc = res?.structuredContent as
-            | { message?: ImQueuedInboundMessage | null; imBridgeStatus?: ImBridgeStatusSummary }
+            | {
+                message?: ImQueuedInboundMessage | null;
+                relayAuthorized?: boolean;
+                imBridgeStatus?: ImBridgeStatusSummary;
+              }
             | undefined;
           if (!cancelled && sc) {
+            if (typeof sc.relayAuthorized === 'boolean') {
+              setRelayAuthorized(sc.relayAuthorized);
+            }
             if (sc.imBridgeStatus) {
               setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
             }
@@ -964,15 +1840,77 @@ export function AppView() {
       }
     };
 
-    timer = window.setTimeout(pollInbox, 1500);
+    timer = window.setTimeout(pollInbox, relayTokenEpoch > 0 ? 150 : 1500);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [imRelayActive]);
+  }, [imRelayActive, relayTokenEpoch]);
+
+  // Companion Web relay loop (desktop sidebar only): keeps desktop relay heartbeat alive,
+  // refreshes tunnel startup status, and forwards turns submitted from the paired mobile PWA.
+  const companionTunnelPending =
+    data?.companionWebStatus?.tunnelState === 'downloading' ||
+    data?.companionWebStatus?.tunnelState === 'starting';
+  const companionRelayActive = Boolean(
+    !companionMode && data?.config.companionWeb?.enabled && (canMessage || companionTunnelPending),
+  );
+  useEffect(() => {
+    if (!companionRelayActive) return;
+    let cancelled = false;
+    let timer = 0;
+
+    const pollCompanion = async () => {
+      if (cancelled) return;
+      const app = appRef.current;
+      if (app && !sendingRef.current) {
+        try {
+          const res = await callAppTool(app, 'story_app_companion_poll_inbox', {
+            takeMessage: canMessage && !imPendingRef.current,
+            heartbeat: canMessage,
+            paneId: paneIdRef.current,
+            ...(rpRelayTokenRef.current ? { rpRelayToken: rpRelayTokenRef.current } : {}),
+          });
+          const sc = res?.structuredContent as
+            | {
+                message?: { id: string; text: string; createdAt: number } | null;
+                relayAuthorized?: boolean;
+                companionWebStatus?: CompanionWebStatusSummary;
+              }
+            | undefined;
+          if (!cancelled && sc) {
+            if (typeof sc.relayAuthorized === 'boolean') {
+              setRelayAuthorized(sc.relayAuthorized);
+            }
+            if (sc.companionWebStatus) {
+              setData((prev) => (prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev));
+            }
+            if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
+              setStatusMsg('收到手机伴侣消息，正在触发演绎...');
+              void sendTextToChatRef.current(sc.message.text, {
+                source: 'ui',
+                companionId: sc.message.id,
+              });
+            }
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(pollCompanion, imPendingRef.current ? 4000 : 2000);
+      }
+    };
+
+    timer = window.setTimeout(pollCompanion, relayTokenEpoch > 0 ? 150 : 800);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [companionRelayActive, relayTokenEpoch]);
 
   async function callTool(
-    name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean },
+    name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean; timeout?: number },
   ): Promise<BootstrapData | undefined> {
     const app = appRef.current;
     if (!app) {
@@ -984,7 +1922,21 @@ export function AppView() {
       setHostCanMessage(Boolean(caps.message));
     }
     try {
-      const res = await callAppTool(app, name, args);
+      const isPresetMutation =
+        name === 'story_app_bootstrap' ||
+        name.includes('preset') ||
+        (name === 'story_app_update_config' && 'activePresetId' in args) ||
+        (name === 'story_app_delete_asset' && args.kind === 'preset') ||
+        ((name === 'story_app_edit_regex' || name === 'story_app_import_regex' || name === 'story_app_manage_regex') &&
+          args.scope === 'preset');
+      if (isPresetMutation) {
+        invalidatePresetFullCache();
+      }
+      const callOptions = normalizeAppToolTimeout(options?.timeout);
+      const res = await callAppTool(app, name, args, callOptions);
+      if (isPresetMutation) {
+        invalidatePresetFullCache();
+      }
       if (res?.isError) {
         const errText =
           (res.content ?? [])
@@ -1072,50 +2024,34 @@ export function AppView() {
     text: string,
     label: string,
   ): Promise<{ jsonText?: string; uploadId?: string } | null> {
-    const CHUNK_SIZE = 384 * 1024;
-    if (text.length <= CHUNK_SIZE) {
+    if (text.length <= UPLOAD_CHUNK_SIZE) {
       return { jsonText: text };
     }
     const app = appRef.current;
-    if (!app) return null;
-    const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const totalChunks = Math.ceil(text.length / CHUNK_SIZE);
-    for (let i = 0; i < totalChunks; i += 1) {
-      setStatusMsg(`正在分片上传${label} (${i + 1}/${totalChunks})...`);
-      const slice = text.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-      try {
-        const res = await callAppTool(app, 'story_app_upload_chunk', {
-          uploadId,
-          chunkIndex: i,
-          totalChunks,
-          data: slice,
-        });
-        if (res?.isError) {
-          const errText =
-            (res.content ?? [])
-              .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
-              .filter(Boolean)
-              .join(' ') || '分片上传失败';
-          setStatusMsg(`上传失败: ${errText}`);
-          return null;
-        }
-      } catch (err) {
-        setStatusMsg(`分片上传失败 (${i + 1}/${totalChunks}): ${String(err)}`);
-        return null;
-      }
+    if (!app) {
+      setStatusMsg('上传失败: 酒馆面板尚未连接');
+      return null;
     }
-    return { uploadId };
+    return stageUploadTextWithApp(app, text, label, setStatusMsg);
   }
 
   async function sendTextToChat(
     rawText: string,
-    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef },
+    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string },
   ) {
     const text = rawText.trim();
     if (!text || sendingRef.current || pendingSend) return;
     const app = appRef.current;
     if (!app || !canMessage) {
-      setStatusMsg('左侧尚未建立对话：请先在左侧发送第一句，再重开或刷新此面板以启用直聊。');
+      const msg = '左侧尚未建立对话：请先在左侧发送第一句，再重开或刷新此面板以启用直聊。';
+      setStatusMsg(msg);
+      if (origin?.companionId && app) {
+        void callAppTool(app, 'story_app_companion_report_result', {
+          id: origin.companionId,
+          ok: false,
+          error: msg,
+        }).catch(() => undefined);
+      }
       return;
     }
     sendingRef.current = true;
@@ -1132,6 +2068,15 @@ export function AppView() {
     let submissionId: string | null = null;
     setPendingSend(text);
     try {
+      if (app instanceof CompanionAppClient) {
+        setStatusMsg('已通过加密通道发送至电脑端 Antigravity，等待落笔并自动同步...');
+        const delivery = await app.sendCompanionInput(text);
+        if (!delivery.ok) {
+          throw new Error(delivery.error ?? '电脑端未能接收消息，原指令已放回输入框');
+        }
+        companionPendingIdRef.current = delivery.id ?? null;
+        return;
+      }
       if (useDirector) {
         // getRandomValues also works in restricted/non-secure iframe contexts where randomUUID is absent.
         const bytes = window.crypto.getRandomValues(new Uint8Array(16));
@@ -1164,6 +2109,8 @@ export function AppView() {
         const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
           text,
           submissionId,
+          paneId: paneIdRef.current,
+          ...(origin?.companionId ? { companionId: origin.companionId } : {}),
           source: origin?.source ?? 'ui',
           ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
           injectedPrompts,
@@ -1206,7 +2153,15 @@ export function AppView() {
       setPendingSend(null);
       composerTextRef.current = text;
       setComposerText(text);
-      setStatusMsg(`发送失败: ${String(err)}`);
+      const errText = err instanceof Error ? err.message : String(err);
+      setStatusMsg(`发送失败: ${errText}`);
+      if (origin?.companionId) {
+        void callAppTool(app, 'story_app_companion_report_result', {
+          id: origin.companionId,
+          ok: false,
+          error: `电脑端发送失败：${errText}`,
+        }).catch(() => undefined);
+      }
       emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
     } finally {
       pendingUserTextRef.current = null;
@@ -1264,10 +2219,9 @@ export function AppView() {
     }
   }
 
-  async function handleCardUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setStatusMsg(`正在解析角色卡 ${file.name}...`);
+  async function uploadCardFile(file: File, replaceTarget?: { id: string; name: string }) {
+    const actionLabel = replaceTarget ? `更新角色卡「${replaceTarget.name}」` : `导入角色卡 ${file.name}`;
+    setStatusMsg(`正在解析 ${file.name}...`);
     try {
       const isPng = file.name.toLowerCase().endsWith('.png');
       let jsonText: string;
@@ -1282,23 +2236,41 @@ export function AppView() {
       }
       const staged = await stageUploadText(jsonText, `角色卡 ${file.name}`);
       if (!staged) return;
-      setStatusMsg(`正在保存角色卡 ${file.name}...`);
+      setStatusMsg(`正在保存 ${file.name}...`);
       const ok = await callTool('story_app_import_card', {
         filename: file.name,
         ...staged,
         avatarDataUrl,
         isPng: false,
-        setActive: true,
+        setActive: replaceTarget ? false : true,
+        ...(replaceTarget ? { replaceCardId: replaceTarget.id } : {}),
       });
       if (ok) {
-        setCardLibraryEpoch((rev) => rev + 1);
-        setStatusMsg(`已导入并启用角色卡: ${file.name}`);
+        if (replaceTarget) {
+          setCardAvatarRefresh((rev) => rev + 1);
+          setStatusMsg(`已更新角色卡「${replaceTarget.name}」（原聊天记录与存档已保留）`);
+        } else {
+          setCardLibraryEpoch((rev) => rev + 1);
+          setStatusMsg(`已导入并启用角色卡: ${file.name}`);
+        }
       }
     } catch (err) {
-      setStatusMsg(`导入角色卡失败: ${err instanceof Error ? err.message : String(err)}`);
+      setStatusMsg(`${actionLabel}失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleCardUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      await uploadCardFile(file);
     } finally {
       e.target.value = '';
     }
+  }
+
+  async function handleCardReplace(id: string, name: string, file: File) {
+    await uploadCardFile(file, { id, name });
   }
 
   async function handlePresetUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -1350,6 +2322,325 @@ export function AppView() {
       }
     });
     return saved;
+  }
+
+  async function importManagedExtensions(fileList: FileList) {
+    const app = appRef.current;
+    if (!app) {
+      setStatusMsg('导入托管扩展失败: 酒馆侧栏尚未连接');
+      return;
+    }
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    try {
+      const zipFile = files.find((f) => /\.zip$/i.test(f.name));
+      if (zipFile) {
+        const buf = await zipFile.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        const b64 = btoa(bin);
+        const staged = await stageUploadText(b64, `扩展包 ${zipFile.name}`);
+        if (!staged) return;
+        const res = await callAppTool(app, 'story_app_managed_extension', {
+          action: 'installZip',
+          filename: zipFile.name,
+          ...(staged.uploadId ? { uploadId: staged.uploadId } : { zipBase64: staged.jsonText }),
+        });
+        const sc = res?.structuredContent as {
+          ok?: boolean;
+          installed?: ManagedExtensionInfo;
+          warning?: string;
+          extensions?: ManagedExtensionInfo[];
+        } | undefined;
+        if (res?.isError || !sc?.ok) {
+          const msg = (res?.content ?? []).map((c) => ('text' in c && typeof c.text === 'string' ? c.text : '')).filter(Boolean).join(' ');
+          throw new Error(msg || '扩展包安装失败');
+        }
+        if (sc.extensions) {
+          setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+        }
+        setStatusMsg(
+          sc.warning
+            ? `已导入扩展「${sc.installed?.displayName ?? zipFile.name}」（默认关闭）· 提示：${sc.warning}`
+            : `已导入托管扩展「${sc.installed?.displayName ?? zipFile.name}」（默认关闭，请手动启用）`,
+        );
+        return;
+      }
+
+      const fileEntries: Array<{ name: string; content: string; encoding: 'utf8' }> = [];
+      for (const f of files) {
+        fileEntries.push({
+          name: (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name,
+          content: await f.text(),
+          encoding: 'utf8',
+        });
+      }
+      const payloadJson = JSON.stringify(fileEntries);
+      const staged = await stageUploadText(payloadJson, `扩展文件 (${files.length})`);
+      if (!staged) return;
+      const res = await callAppTool(app, 'story_app_managed_extension', {
+        action: 'installFiles',
+        filename: files[0]?.name || 'custom-extension',
+        ...(staged.uploadId ? { uploadId: staged.uploadId } : { files: fileEntries }),
+      });
+      const sc = res?.structuredContent as {
+        ok?: boolean;
+        installed?: ManagedExtensionInfo;
+        warning?: string;
+        extensions?: ManagedExtensionInfo[];
+      } | undefined;
+      if (res?.isError || !sc?.ok) {
+        const msg = (res?.content ?? []).map((c) => ('text' in c && typeof c.text === 'string' ? c.text : '')).filter(Boolean).join(' ');
+        throw new Error(msg || '扩展文件安装失败');
+      }
+      if (sc.extensions) {
+        setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+      }
+      setStatusMsg(
+        sc.warning
+          ? `已导入扩展「${sc.installed?.displayName ?? files[0].name}」（默认关闭）· 提示：${sc.warning}`
+          : `已导入托管扩展「${sc.installed?.displayName ?? files[0].name}」（默认关闭，请手动启用）`,
+      );
+    } catch (err) {
+      setStatusMsg(`导入托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function installManagedExtensionFromUrl(url: string, branch?: string): Promise<boolean> {
+    const app = appRef.current;
+    if (!app) {
+      setStatusMsg('在线安装托管扩展失败: 酒馆侧栏尚未连接');
+      return false;
+    }
+    const cleanUrl = url.trim();
+    if (!cleanUrl) return false;
+    try {
+      setStatusMsg(`正在下载托管扩展: ${cleanUrl} ...`);
+      const res = await callAppTool(
+        app,
+        'story_app_managed_extension',
+        {
+          action: 'installUrl',
+          url: cleanUrl,
+          ...(branch?.trim() ? { branch: branch.trim() } : {}),
+        },
+        { timeout: 120_000 },
+      );
+      const sc = res?.structuredContent as
+        | {
+            ok?: boolean;
+            installed?: ManagedExtensionInfo;
+            warning?: string;
+            extensions?: ManagedExtensionInfo[];
+          }
+        | undefined;
+      if (res?.isError || !sc?.ok) {
+        const msg = (res?.content ?? [])
+          .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join(' ');
+        throw new Error(msg || '在线下载扩展失败');
+      }
+      if (sc.extensions) {
+        setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+      }
+      if (sc.installed?.id) {
+        const installedId = sc.installed.id;
+        clearManagedExtAttempted(installedId);
+        setManagedExtUpdateChecks((prev) => {
+          if (!(installedId in prev)) return prev;
+          const next = { ...prev };
+          delete next[installedId];
+          return next;
+        });
+      }
+      setStatusMsg(
+        sc.warning
+          ? `已在线安装扩展「${sc.installed?.displayName ?? cleanUrl}」（默认关闭）· 提示：${sc.warning}`
+          : `已在线安装托管扩展「${sc.installed?.displayName ?? cleanUrl}」（默认关闭，请手动启用）`,
+      );
+      return true;
+    } catch (err) {
+      setStatusMsg(`在线安装托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  async function checkManagedExtensionUpdates(id?: string): Promise<void> {
+    const app = appRef.current;
+    if (!app) {
+      setStatusMsg('检查扩展更新失败: 酒馆侧栏尚未连接');
+      return;
+    }
+    try {
+      setStatusMsg('正在检查托管扩展更新...');
+      const res = await callAppTool(
+        app,
+        'story_app_managed_extension',
+        {
+          action: 'checkUpdate',
+          ...(id ? { id } : {}),
+        },
+        { timeout: 120_000 },
+      );
+      const sc = res?.structuredContent as
+        | {
+            ok?: boolean;
+            checks?: ManagedExtensionUpdateCheck[];
+          }
+        | undefined;
+      if (res?.isError || !sc?.ok) {
+        const msg = (res?.content ?? [])
+          .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join(' ');
+        throw new Error(msg || '检查更新失败');
+      }
+      const list = sc.checks ?? [];
+      setManagedExtUpdateChecks((prev) => {
+        const next = { ...prev };
+        for (const item of list) {
+          next[item.id] = item;
+        }
+        return next;
+      });
+      const hasUpdateCount = list.filter((c) => c.hasUpdate).length;
+      const errCount = list.filter((c) => Boolean(c.error)).length;
+      if (hasUpdateCount > 0) {
+        setStatusMsg(
+          `检查完成：发现 ${hasUpdateCount} 个托管扩展可更新${errCount > 0 ? `（${errCount} 个检查异常）` : ''}`,
+        );
+      } else if (errCount > 0) {
+        setStatusMsg(`检查完成：${errCount} 个扩展检查失败，其余未发现更新`);
+      } else {
+        setStatusMsg('检查完成：所有可检测的托管扩展均已是最新版本');
+      }
+    } catch (err) {
+      setStatusMsg(`检查托管扩展更新失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function applyManagedExtensionUpdate(opts: { id?: string; all?: boolean }): Promise<void> {
+    const app = appRef.current;
+    if (!app) {
+      setStatusMsg('更新托管扩展失败: 酒馆侧栏尚未连接');
+      return;
+    }
+    try {
+      setStatusMsg(opts.all ? '正在批量更新托管扩展...' : `正在更新托管扩展 ${opts.id ?? ''} ...`);
+      const res = await callAppTool(
+        app,
+        'story_app_managed_extension',
+        {
+          action: 'update',
+          ...(opts.all ? { all: true } : { id: opts.id }),
+        },
+        { timeout: 120_000 },
+      );
+      const sc = res?.structuredContent as
+        | {
+            ok?: boolean;
+            updated?: ManagedExtensionInfo[];
+            errors?: string[];
+            extensions?: ManagedExtensionInfo[];
+          }
+        | undefined;
+      if (res?.isError || !sc?.ok) {
+        const msg = (res?.content ?? [])
+          .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join(' ');
+        throw new Error(msg || '更新扩展失败');
+      }
+      if (sc.extensions) {
+        setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+      }
+      const updatedList = sc.updated ?? [];
+      let anyCurrentlyLoaded = false;
+      for (const item of updatedList) {
+        clearManagedExtAttempted(item.id);
+        if (managedExtLoadedRef.current.has(item.id)) {
+          anyCurrentlyLoaded = true;
+        }
+      }
+      setManagedExtUpdateChecks((prev) => {
+        const next = { ...prev };
+        for (const item of updatedList) {
+          next[item.id] = {
+            id: item.id,
+            checkable: true,
+            hasUpdate: false,
+            currentVersion: item.version,
+            remoteVersion: item.version,
+            currentCommitSha: item.commitSha,
+            remoteCommitSha: item.commitSha,
+            repoUrl: item.repoUrl,
+            branch: item.branch,
+          };
+        }
+        return next;
+      });
+      const partialErrors = sc.errors ?? [];
+      if (updatedList.length === 0) {
+        setStatusMsg(
+          partialErrors.length > 0
+            ? `批量更新失败: ${partialErrors.join('；')}`
+            : '未发现需要更新的托管扩展',
+        );
+      } else {
+        const names = updatedList.map((u) => `${u.displayName} v${u.version}`).join('、');
+        const partialSuffix =
+          partialErrors.length > 0 ? `；部分失败：${partialErrors.join('；')}` : '';
+        setStatusMsg(
+          anyCurrentlyLoaded
+            ? `已更新 ${names}（刷新侧栏后加载新版脚本）${partialSuffix}`
+            : `已更新托管扩展：${names}${partialSuffix}`,
+        );
+      }
+    } catch (err) {
+      setStatusMsg(`更新托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function updateManagedExtension(id: string): Promise<void> {
+    await applyManagedExtensionUpdate({ id });
+  }
+
+  async function updateAllManagedExtensions(): Promise<void> {
+    await applyManagedExtensionUpdate({ all: true });
+  }
+
+  async function deleteManagedExtension(id: string) {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      clearManagedExtAttempted(id);
+      disposeManagedExtGraphs(id);
+      removeManagedExtStyleTags(id);
+      const res = await callAppTool(app, 'story_app_managed_extension', { action: 'delete', id });
+      const sc = res?.structuredContent as { ok?: boolean; extensions?: ManagedExtensionInfo[] } | undefined;
+      if (!res?.isError && sc?.extensions) {
+        setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+        setManagedExtErrors((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setManagedExtUpdateChecks((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setStatusMsg(`已移除托管扩展 ${id}（刷新侧栏后完全卸载）`);
+      }
+    } catch (err) {
+      setStatusMsg(`移除托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   function stageRegexImport(target: RegexTarget, fileName: string, jsonText: string, raw: unknown) {
@@ -1493,12 +2784,18 @@ export function AppView() {
       const text = await file.text();
       const staged = await stageUploadText(text, `聊天记录 ${file.name}`);
       if (!staged) return;
-      const ok = await callTool('story_app_import_chat_history', {
-        filename: file.name,
-        ...staged,
-      });
+      setStatusMsg(`正在导入并保存聊天记录 ${file.name}...`);
+      const ok = await callTool(
+        'story_app_import_chat_history',
+        {
+          filename: file.name,
+          ...staged,
+        },
+        { timeout: CHAT_HISTORY_IMPORT_TIMEOUT_MS },
+      );
       if (ok) {
-        setStatusMsg(`已导入聊天记录: ${file.name}（共 ${ok.storyTurns?.length ?? 0} 轮）`);
+        const totalTurns = resolveImportedChatTurnCount(ok);
+        setStatusMsg(`已导入聊天记录: ${file.name}（共 ${totalTurns} 轮）`);
       }
     } catch (err) {
       setStatusMsg(`导入聊天记录失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -1536,7 +2833,117 @@ export function AppView() {
     if (!data?.config.activePresetId) return null;
     return data.presets.find((p) => p.id === data.config.activePresetId) ?? null;
   }, [data]);
-  completionSettingsRef.current = activePreset?.samplingMeta ?? {};
+  {
+    const target = completionSettingsRef.current;
+    const nextPresetId = data ? (activePreset?.id ?? null) : completionSettingsPresetIdRef.current;
+    const prevPresetId = completionSettingsPresetIdRef.current;
+    const switchedRealPreset =
+      typeof prevPresetId === 'string' &&
+      prevPresetId.length > 0 &&
+      nextPresetId !== prevPresetId;
+    if (data) {
+      completionSettingsPresetIdRef.current = nextPresetId;
+    }
+
+    if (switchedRealPreset) {
+      for (const k of Object.keys(target)) {
+        delete target[k];
+      }
+    }
+    if (activePreset?.samplingMeta && typeof activePreset.samplingMeta === 'object') {
+      Object.assign(target, activePreset.samplingMeta);
+    }
+    target.preset_settings_openai = activePreset?.name ?? 'Default';
+
+    const presetPrompts = activePreset?.prompts ?? [];
+    const presetIds = new Set(presetPrompts.map((p) => p.identifier));
+    const prevPrompts =
+      !switchedRealPreset && Array.isArray(target.prompts)
+        ? (target.prompts as Array<Record<string, unknown>>)
+        : [];
+    const existingById = new Map<string, Record<string, unknown>>();
+    const extraRuntimePrompts: Array<Record<string, unknown>> = [];
+    for (const item of prevPrompts) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof item.identifier === 'string' ? item.identifier : '';
+      if (id && presetIds.has(id)) {
+        existingById.set(id, item);
+      } else {
+        extraRuntimePrompts.push(item);
+      }
+    }
+    const nextPrompts: Array<Record<string, unknown>> = presetPrompts.map((p) => {
+      const existing = existingById.get(p.identifier);
+      if (existing) {
+        existing.name = p.name;
+        existing.role = p.role || (typeof existing.role === 'string' && existing.role ? existing.role : 'system');
+        existing.enabled = p.enabled;
+        existing.marker = p.marker;
+        if (!('system_prompt' in existing)) existing.system_prompt = false;
+        if (typeof existing.content !== 'string') existing.content = '';
+        return existing;
+      }
+      return {
+        identifier: p.identifier,
+        name: p.name,
+        role: p.role || 'system',
+        enabled: p.enabled,
+        marker: p.marker,
+        system_prompt: false,
+        content: '',
+      };
+    });
+    nextPrompts.push(...extraRuntimePrompts);
+    if (Array.isArray(target.prompts)) {
+      (target.prompts as Array<Record<string, unknown>>).splice(
+        0,
+        (target.prompts as Array<Record<string, unknown>>).length,
+        ...nextPrompts,
+      );
+    } else {
+      target.prompts = nextPrompts;
+    }
+
+    const baseOrder = presetPrompts.map((p) => ({ identifier: p.identifier, enabled: p.enabled }));
+    const prevPromptOrder =
+      !switchedRealPreset && Array.isArray(target.prompt_order)
+        ? (target.prompt_order as Array<{ character_id?: number; order?: Array<{ identifier: string; enabled: boolean }> }>)
+        : [];
+    const prevGlobalSlot = prevPromptOrder.find((entry) => entry && entry.character_id === 100001);
+    const extraOrderItems = (Array.isArray(prevGlobalSlot?.order) ? prevGlobalSlot!.order! : []).filter(
+      (o) => o && typeof o.identifier === 'string' && !presetIds.has(o.identifier),
+    );
+    const mergedOrder = [...baseOrder, ...extraOrderItems];
+    if (Array.isArray(target.prompt_order) && target.prompt_order.length >= 2) {
+      const arr = target.prompt_order as Array<Record<string, unknown>>;
+      if (!arr[0] || typeof arr[0] !== 'object') arr[0] = { character_id: 100000, order: [] };
+      if (!Array.isArray(arr[0].order)) arr[0].order = [];
+      if (!arr[1] || typeof arr[1] !== 'object') arr[1] = { character_id: 100001, order: mergedOrder };
+      else {
+        arr[1].character_id = 100001;
+        arr[1].order = mergedOrder;
+      }
+    } else {
+      target.prompt_order = [
+        { character_id: 100000, order: [] },
+        { character_id: 100001, order: mergedOrder },
+      ];
+    }
+
+    if (
+      switchedRealPreset ||
+      !target.extensions ||
+      typeof target.extensions !== 'object' ||
+      Array.isArray(target.extensions)
+    ) {
+      target.extensions = { regex_scripts: [] };
+    } else {
+      const extObj = target.extensions as Record<string, unknown>;
+      if (!Array.isArray(extObj.regex_scripts)) {
+        extObj.regex_scripts = [];
+      }
+    }
+  }
 
   // Include backend content hashes so equal-length edits invalidate the stage.
   // Disabled global imports should not restart existing card or preset scripts.
@@ -1737,6 +3144,8 @@ export function AppView() {
           keys: Array.isArray(edited.key) ? edited.key.filter(value => typeof value === 'string') : entry.keys,
           constant: typeof edited.constant === 'boolean' ? edited.constant : entry.constant,
           enabled: typeof edited.disable === 'boolean' ? !edited.disable : entry.enabled,
+          order: typeof edited.order === 'number' && Number.isFinite(edited.order) ? edited.order : entry.order,
+          displayIndex: extractWorldInfoDisplayIndex(edited) ?? entry.displayIndex,
         } : entry),
       } : item),
     });
@@ -1751,12 +3160,118 @@ export function AppView() {
         ? { ...card, embeddedLorebookCount: fresh.entries.length, embeddedLorebookEntries: fresh.entries.map(entry => ({
           entryKey: entry.entryKey, uid: String(entry.uid), comment: entry.comment ?? entry.name ?? '', keys: entry.keys ?? [],
           constant: entry.constant ?? false, enabled: entry.enabled ?? !entry.disable, order: entry.order ?? 100,
+          displayIndex: entry.displayIndex,
         })) } : card),
       lorebooks: current.lorebooks.map(book => book.id === name || book.name === name ? { ...book, entryCount: fresh.entries.length } : book),
     } : current);
     await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, name, fresh.entries);
   }
-  const extensionSettings = useMemo(() => ({ regexBinding: {}, variables: { global: {} } }), [enabledHelperSig]);
+  const persistExtensionSettingsNow = useCallback(async () => {
+    if (companionMode) return;
+    const app = appRef.current;
+    if (!app) return;
+    if (!extSettingsReadyRef.current) {
+      extSettingsDirtyBeforeReadyRef.current = true;
+      return;
+    }
+    try {
+      const jsonText = JSON.stringify(extensionSettingsRef.current);
+      if (jsonText.length <= 240_000) {
+        await callAppTool(app, 'story_app_save_extension_settings', { jsonText, replace: true });
+      } else {
+        const chunkSize = 220_000;
+        const totalChunks = Math.ceil(jsonText.length / chunkSize);
+        const uploadId = `extset-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        for (let i = 0; i < totalChunks; i += 1) {
+          await callAppTool(app, 'story_app_upload_chunk', {
+            uploadId,
+            chunkIndex: i,
+            totalChunks,
+            data: jsonText.slice(i * chunkSize, (i + 1) * chunkSize),
+          });
+        }
+        await callAppTool(app, 'story_app_save_extension_settings', { uploadId, replace: true });
+      }
+    } catch {
+      // ignore transient save error
+    }
+  }, [companionMode]);
+  const saveSettingsDebounced = useCallback(() => {
+    if (extSettingsSaveTimerRef.current !== null) {
+      window.clearTimeout(extSettingsSaveTimerRef.current);
+    }
+    extSettingsSaveTimerRef.current = window.setTimeout(() => {
+      extSettingsSaveTimerRef.current = null;
+      void persistExtensionSettingsNow();
+    }, 450);
+  }, [persistExtensionSettingsNow]);
+  useEffect(() => {
+    if (!data || extSettingsHydratedRef.current) return;
+    const app = appRef.current;
+    if (!app) return;
+    extSettingsHydratedRef.current = true;
+    void (async () => {
+      try {
+        let offset: number | undefined = 0;
+        const parts: string[] = [];
+        let loaded: Record<string, unknown> | null = null;
+        let failed = false;
+        while (offset !== undefined) {
+          const res = await callAppTool(app, 'story_app_get_extension_settings', { offset });
+          if (res?.isError) {
+            failed = true;
+            break;
+          }
+          const sc = (res?.structuredContent ?? {}) as { settings?: Record<string, unknown>; chunk?: string; next?: number | null };
+          if (sc.settings && typeof sc.settings === 'object') {
+            loaded = sc.settings;
+            break;
+          }
+          if (typeof sc.chunk === 'string') parts.push(sc.chunk);
+          offset = typeof sc.next === 'number' ? sc.next : undefined;
+        }
+        if (failed) {
+          extSettingsHydratedRef.current = false;
+          return;
+        }
+        if (!loaded && parts.length > 0) {
+          loaded = JSON.parse(parts.join('')) as Record<string, unknown>;
+        }
+        if (loaded && typeof loaded === 'object') {
+          const target = extensionSettingsRef.current;
+          for (const [k, v] of Object.entries(loaded)) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            const cur = target[k];
+            const isDefaultPlaceholder =
+              cur === undefined ||
+              (k === 'regex' && Array.isArray(cur) && cur.length === 0) ||
+              (k === 'regexBinding' && cur && typeof cur === 'object' && Object.keys(cur as Record<string, unknown>).length === 0) ||
+              (k === 'variables' &&
+                cur &&
+                typeof cur === 'object' &&
+                Object.keys(cur as Record<string, unknown>).length === 1 &&
+                (cur as { global?: unknown }).global &&
+                typeof (cur as { global?: unknown }).global === 'object' &&
+                Object.keys((cur as { global: Record<string, unknown> }).global).length === 0);
+            if (isDefaultPlaceholder) {
+              target[k] = v;
+            }
+          }
+        }
+        if (!Array.isArray(extensionSettingsRef.current.regex)) {
+          extensionSettingsRef.current.regex = [];
+        }
+        extSettingsReadyRef.current = true;
+        if (extSettingsDirtyBeforeReadyRef.current) {
+          extSettingsDirtyBeforeReadyRef.current = false;
+          void persistExtensionSettingsNow();
+        }
+      } catch {
+        extSettingsHydratedRef.current = false;
+      }
+    })();
+  }, [data, persistExtensionSettingsNow]);
+  const extensionSettings = extensionSettingsRef.current;
   const rowExtras = useMemo(() => new Map<string | object, Record<string, unknown>>(), [cardKey, slotKey]);
   const readContext = () => {
     const chatId = data?.activeChatSlot || 'default';
@@ -1778,13 +3293,31 @@ export function AppView() {
       chatBuffer.splice(0, chatBuffer.length, ...storedChat);
       if (draft) chatBuffer.push({ name: name1, is_user: true, is_system: false, mes: draft, message: draft });
     }
+    if (!Array.isArray(extensionSettings.regex)) {
+      extensionSettings.regex = [];
+    }
     return {
       name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
       characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
       chat: chatBuffer, loadWorldInfo, saveWorldInfo, reloadWorldInfoEditor,
       rowTarget: (row: typeof chatBuffer[number]) => chatView.targets[chatBuffer.indexOf(row)],
-      rowExtras, extensionSettings, saveSettingsDebounced: () => {}, onlineStatus: 'connected',
-      chatCompletionSettings: activePreset?.samplingMeta ?? {},
+      rowExtras, extensionSettings, saveSettingsDebounced, onlineStatus: 'connected',
+      saveChat: async () => { await persistExtensionSettingsNow(); return true; },
+      saveChatConditional: async () => { await persistExtensionSettingsNow(); return true; },
+      deleteLastMessage: async () => {
+        const lastIdx = chatBuffer.length - 1;
+        if (lastIdx > 0) {
+          await handleMutateMessages([{ kind: 'delete', message_ids: [lastIdx] }]);
+          return true;
+        }
+        return false;
+      },
+      executeSlashCommandsWithOptions: async (cmd: string) => {
+        const hostWin = window as unknown as { triggerSlash?: (c: string) => Promise<unknown> };
+        const res = typeof hostWin.triggerSlash === 'function' ? await hostWin.triggerSlash(cmd) : '';
+        return { pipe: res == null ? '' : String(res), isAborted: false };
+      },
+      chatCompletionSettings: completionSettingsRef.current,
       // The AGY model's tokenizer is not exposed here. UTF-8 bytes give card budget checks a conservative estimate.
       getTokenCountAsync: async (value: string) => new TextEncoder().encode(String(value)).length,
       chatMetadata: { variables: scopedVarsRef.current.chat ?? {} },
@@ -1799,31 +3332,503 @@ export function AppView() {
       registerFunctionTool: toolRegistry.registerFunctionTool,
       unregisterFunctionTool: toolRegistry.unregisterFunctionTool,
       canPerformToolCalls: toolRegistry.canPerformToolCalls,
+      uuidv4: hostUuidv4,
+      isMobile: () => false,
+      POPUP_TYPE: ST_POPUP_TYPE,
+      callGenericPopup: async (..._args: unknown[]) => 0,
+      reloadCurrentChat: async () => {},
+      substituteParams: (s: unknown) => String(s ?? ''),
+      substituteParamsExtended: (s: unknown) => String(s ?? ''),
+      renderExtensionTemplateAsync: async (
+        extensionName?: unknown,
+        templateId?: unknown,
+        templateData?: unknown,
+      ) => {
+        const cleanExtName = String(extensionName ?? '')
+          .trim()
+          .replace(/^\/+|\/+$/g, '')
+          .replace(/^scripts\/extensions\//i, '');
+        const cleanTplId = String(templateId ?? '')
+          .trim()
+          .replace(/^\/+/, '');
+        if (!cleanExtName || !cleanTplId) return '<div></div>';
+        const tplFile = /\.html?$/i.test(cleanTplId) ? cleanTplId : `${cleanTplId}.html`;
+        try {
+          const res = await window.fetch(`/scripts/extensions/${cleanExtName}/${tplFile}`, {
+            method: 'GET',
+          });
+          if (!res.ok) return '<div></div>';
+          let html = await res.text();
+          if (templateData && typeof templateData === 'object' && !Array.isArray(templateData)) {
+            const dict = templateData as Record<string, unknown>;
+            html = html
+              .replace(/\{\{\{\s*([a-zA-Z0-9_]+)\s*\}\}\}/g, (full, key: string) =>
+                key in dict && dict[key] != null ? String(dict[key]) : full,
+              )
+              .replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (full, key: string) =>
+                key in dict && dict[key] != null
+                  ? String(dict[key])
+                      .replace(/&/g, '&amp;')
+                      .replace(/</g, '&lt;')
+                      .replace(/>/g, '&gt;')
+                      .replace(/"/g, '&quot;')
+                      .replace(/'/g, '&#39;')
+                  : full,
+              );
+          }
+          return html;
+        } catch {
+          return '<div></div>';
+        }
+      },
+      t: hostTranslateTag,
+      generateRaw: async (options: unknown) => {
+        const req = (typeof options === 'string' ? { prompt: options } : (options && typeof options === 'object' ? options : {})) as Record<string, unknown>;
+        const customApi = (req.custom_api && typeof req.custom_api === 'object' ? req.custom_api : null) as Record<string, unknown> | null;
+        const customUrl = String(
+          customApi?.apiurl ??
+            customApi?.api_url ??
+            customApi?.custom_url ??
+            customApi?.url ??
+            customApi?.baseUrl ??
+            customApi?.base_url ??
+            customApi?.endpoint ??
+            req.custom_url ??
+            req.reverse_proxy ??
+            req.apiurl ??
+            req.api_url ??
+            req.baseUrl ??
+            req.base_url ??
+            '',
+        ).trim();
+        if (!customUrl) {
+          throw new Error('generateRaw 需要在扩展中填写自定义第三方外部模型 API 地址（TavernInAGY 不通过 AGY 主模型自动代跑扩展请求）。');
+        }
+        const apiKey = String(
+          customApi?.key ?? customApi?.apiKey ?? customApi?.api_key ?? req.proxy_password ?? req.apiKey ?? req.api_key ?? '',
+        ).trim();
+        const model = String(customApi?.model ?? req.model ?? '').trim();
+        const messages: Array<{ role: string; content: string }> = [];
+        const sysPrompt = typeof req.systemPrompt === 'string' ? req.systemPrompt : (typeof req.system_prompt === 'string' ? req.system_prompt : '');
+        if (sysPrompt.trim()) messages.push({ role: 'system', content: sysPrompt });
+        if (Array.isArray(req.messages)) {
+          for (const m of req.messages) {
+            if (m && typeof m === 'object' && typeof (m as { content?: unknown }).content === 'string') {
+              const role = (m as { role?: unknown }).role;
+              messages.push({
+                role: role === 'system' || role === 'assistant' ? role : 'user',
+                content: String((m as { content: string }).content),
+              });
+            }
+          }
+        } else {
+          const promptText = typeof req.prompt === 'string' ? req.prompt : (typeof req.quietPrompt === 'string' ? req.quietPrompt : '');
+          if (promptText.trim()) messages.push({ role: 'user', content: promptText });
+        }
+        if (typeof req.prefill === 'string' && req.prefill.length > 0) {
+          messages.push({ role: 'assistant', content: req.prefill });
+        }
+        if (messages.length === 0) {
+          throw new Error('generateRaw 缺少可发送的 prompt 或 messages。');
+        }
+        const payload: Record<string, unknown> = { custom_url: customUrl, model, messages, stream: false };
+        if (apiKey) payload.proxy_password = apiKey;
+        if (typeof req.maxLength === 'number' && req.maxLength > 0) payload.max_tokens = req.maxLength;
+        for (const field of [
+          'max_tokens', 'max_completion_tokens', 'temperature', 'top_p', 'top_k',
+          'presence_penalty', 'frequency_penalty', 'stop', 'response_format', 'seed',
+          'reasoning_effort', 'thinking',
+        ] as const) {
+          if (req[field] !== undefined) payload[field] = req[field];
+        }
+        const signal = req.signal instanceof AbortSignal ? req.signal : undefined;
+        signal?.throwIfAborted();
+        const res = await handleApiProxy('generate', payload, signal);
+        const body = (res.body && typeof res.body === 'object' ? res.body : null) as Record<string, unknown> | null;
+        if (res.status < 200 || res.status >= 300) {
+          const errMsg = (body?.error as { message?: string } | undefined)?.message || `HTTP ${res.status}`;
+          throw new Error(errMsg);
+        }
+        const choices = Array.isArray(body?.choices) ? body.choices : [];
+        const first = choices[0] as { message?: { content?: unknown }; text?: unknown } | undefined;
+        const rawContent = first?.message?.content ?? first?.text ?? body?.text ?? '';
+        if (Array.isArray(rawContent)) {
+          return rawContent.map((part) => (part && typeof (part as { text?: unknown }).text === 'string' ? (part as { text: string }).text : '')).join('');
+        }
+        return typeof rawContent === 'string' ? rawContent : '';
+      },
+      generateQuietPrompt: async (options: unknown) => {
+        const req = (typeof options === 'string' ? { prompt: options } : (options && typeof options === 'object' ? options : {})) as Record<string, unknown>;
+        return contextReader.current().generateRaw(req);
+      },
+      registerSlashCommand: slashRegistry.registerSlashCommand,
+      SlashCommandParser: slashRegistry.SlashCommandParser,
+      SlashCommand: slashRegistry.SlashCommand,
+      SlashCommandArgument: slashRegistry.SlashCommandArgument,
+      SlashCommandNamedArgument: slashRegistry.SlashCommandNamedArgument,
+      ARGUMENT_TYPE: slashRegistry.ARGUMENT_TYPE,
     };
   };
   const contextReader = useRef(readContext);
   useLayoutEffect(() => { contextReader.current = readContext; });
   useLayoutEffect(() => {
-    const host = window as Window & { SillyTavern?: { getContext: () => unknown } };
+    ensureHostDomCompatShims();
+    const host = window as Window & {
+      SillyTavern?: { getContext: () => unknown };
+      extension_settings?: Record<string, unknown>;
+      event_types?: typeof ST_EVENT_TYPES;
+      tavern_events?: typeof ST_EVENT_TYPES;
+      AutoCardUpdaterAPI?: Record<string, unknown>;
+      SlashCommandParser?: unknown;
+      SlashCommand?: unknown;
+    };
     const previous = host.SillyTavern;
     const originalFetch = window.fetch;
     const api = { getContext: () => contextReader.current() };
     for (const key of [
-      'extensionSettings', 'saveSettingsDebounced', 'name1', 'name2', 'chatId', 'characterId', 'groupId',
+      'extensionSettings', 'saveSettingsDebounced', 'saveChat', 'saveChatConditional',
+      'deleteLastMessage', 'executeSlashCommandsWithOptions',
+      'name1', 'name2', 'chatId', 'characterId', 'groupId',
       'onlineStatus', 'getCurrentChatId', 'characters', 'chat', 'chatMetadata', 'chatCompletionSettings',
       'eventSource', 'eventTypes', 'getRequestHeaders', 'ToolManager', 'registerFunctionTool',
       'unregisterFunctionTool', 'canPerformToolCalls',
+      'uuidv4', 'isMobile', 'POPUP_TYPE', 'callGenericPopup', 'reloadCurrentChat',
+      'substituteParams', 'substituteParamsExtended', 'renderExtensionTemplateAsync', 't',
+      'generateRaw', 'generateQuietPrompt',
+      'registerSlashCommand', 'SlashCommandParser', 'SlashCommand',
+      'SlashCommandArgument', 'SlashCommandNamedArgument', 'ARGUMENT_TYPE',
     ] as const) Object.defineProperty(api, key, { get: () => contextReader.current()[key] });
     host.SillyTavern = api;
-    const worldFetch = createWorldInfoFetch(originalFetch.bind(window), name => contextReader.current().loadWorldInfo(name), document.baseURI);
-    window.fetch = createChatApiFetch(worldFetch, handleApiProxy, document.baseURI);
+    host.extension_settings = extensionSettingsRef.current;
+    host.event_types = ST_EVENT_TYPES;
+    host.tavern_events = ST_EVENT_TYPES;
+    if (!host.SlashCommandParser) host.SlashCommandParser = slashRegistry.SlashCommandParser;
+    if (!host.SlashCommand) host.SlashCommand = slashRegistry.SlashCommand;
+    if (!host.AutoCardUpdaterAPI || (host.AutoCardUpdaterAPI as { __tavernInAgyBridge?: boolean }).__tavernInAgyBridge) {
+      host.AutoCardUpdaterAPI = createAutoCardUpdaterBridge({
+        getApp: () => appRef.current,
+        getCachedTables: () => latestDataForProxyRef.current?.tableDbStatus?.sheets ?? null,
+        onRefreshTableDb: () => {
+          const app = appRef.current;
+          if (!app) return;
+          void callAppTool(app, 'story_app_get_table_db_status', {}).then((res) => {
+            const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
+            if (sc?.tableDbStatus) {
+              setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+            }
+          }).catch(() => {});
+        },
+      });
+    }
+    const stFetch = createStApiFetch(
+      originalFetch.bind(window),
+      {
+        getApp: () => appRef.current,
+        readWorldInfo: (name) => contextReader.current().loadWorldInfo(name),
+        saveWorldInfo: (name, doc) => contextReader.current().saveWorldInfo(name, doc),
+        getActiveCard: () => {
+          const cur = latestDataForProxyRef.current;
+          if (!cur?.config.activeCardId) return null;
+          const card = cur.cards.find((c) => c.id === cur.config.activeCardId);
+          return card ? {
+            id: card.id,
+            name: card.name,
+            avatar: card.avatar,
+            description: card.charData?.description ?? card.description,
+            personality: card.charData?.personality ?? card.personality,
+            scenario: card.charData?.scenario ?? card.scenario,
+            firstMessage: card.firstMessage,
+            tags: card.tags,
+          } : null;
+        },
+        getChatSlots: () => (latestDataForProxyRef.current?.chatSlots ?? []).map((s) => ({
+          slotId: s.slotId,
+          title: s.label,
+          turnCount: s.turnCount,
+          updatedAt: s.updatedAt,
+        })),
+        getChatBuffer: () => contextReader.current().chat as unknown as Array<Record<string, unknown>>,
+        onAfterSaveChat: () => { saveSettingsDebounced(); },
+      },
+      document.baseURI,
+    );
+    window.fetch = createChatApiFetch(stFetch, handleApiProxy, document.baseURI);
     const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
+
     return () => {
       uninstallExportBridge();
       if (previous) host.SillyTavern = previous; else delete host.SillyTavern;
       window.fetch = originalFetch;
     };
-  }, [handleApiProxy, handleExportFile]);
+  }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
+
+  const hostMountEnabled = !companionMode && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
+  hostMountEnabledRef.current = hostMountEnabled;
+  const hostDomModulePatchEnabled = hostMountEnabled;
+  const userDisplayRegexScripts = useMemo(
+    () =>
+      (data?.activeDisplayRegexScripts ?? []).filter(
+        (s) =>
+          !s.disabled &&
+          Boolean(s.findRegex?.trim()) &&
+          !(s.promptOnly && !s.markdownOnly) &&
+          (s.strictPlacement || s.placement?.length ? s.placement?.includes(1) : true),
+      ),
+    [data?.activeDisplayRegexScripts],
+  );
+  useLayoutEffect(() => {
+    if (!hostDomModulePatchEnabled) return;
+
+    // Opt-in only: intercept inline `<script type="module">` dynamically appended by ST community
+    // scripts (e.g. SPreset `regex_bind/inject.js` `importFromModule`) when host DOM mount is enabled.
+    const guardDeferredScriptText = (el: HTMLScriptElement) => {
+      const marker = el as HTMLScriptElement & { __tavernModuleTextGuarded__?: boolean };
+      if (marker.__tavernModuleTextGuarded__) return;
+      Object.defineProperty(marker, '__tavernModuleTextGuarded__', { value: true, configurable: true });
+      const nodeTextDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+      const scriptTextDesc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'text');
+      const elemHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+      const maybeRewrite = (val: unknown): string => {
+        const str = val == null ? '' : String(val);
+        if (
+          el.dataset?.tavernManagedExtModule === '1' ||
+          el.getAttribute?.('data-tavern-managed-ext-module') === '1'
+        ) {
+          return str;
+        }
+        const typeAttr = (el.type || el.getAttribute?.('type') || '').trim().toLowerCase();
+        if (typeAttr !== 'module' || el.src || el.getAttribute?.('src')) return str;
+        return rewriteStInternalModuleScript(str) ?? str;
+      };
+      if (nodeTextDesc?.set && nodeTextDesc.get) {
+        Object.defineProperty(el, 'textContent', {
+          configurable: true,
+          get() { return nodeTextDesc.get!.call(this); },
+          set(v: unknown) { nodeTextDesc.set!.call(this, maybeRewrite(v)); },
+        });
+      }
+      if (scriptTextDesc?.set && scriptTextDesc.get) {
+        Object.defineProperty(el, 'text', {
+          configurable: true,
+          get() { return scriptTextDesc.get!.call(this); },
+          set(v: unknown) { scriptTextDesc.set!.call(this, maybeRewrite(v)); },
+        });
+      }
+      if (elemHtmlDesc?.set && elemHtmlDesc.get) {
+        Object.defineProperty(el, 'innerHTML', {
+          configurable: true,
+          get() { return elemHtmlDesc.get!.call(this); },
+          set(v: unknown) { elemHtmlDesc.set!.call(this, maybeRewrite(v)); },
+        });
+      }
+    };
+    const patchInlineStModuleScriptsInNode = (node: Node | null | undefined): void => {
+      if (!node) return;
+      const patchOne = (el: HTMLScriptElement) => {
+        if (
+          el.dataset?.tavernManagedExtModule === '1' ||
+          el.getAttribute?.('data-tavern-managed-ext-module') === '1'
+        ) {
+          return;
+        }
+        if (el.src || el.getAttribute?.('src')) return;
+        const typeAttr = (el.type || el.getAttribute?.('type') || '').trim().toLowerCase();
+        const raw = el.textContent || el.text || '';
+        if (!raw) {
+          guardDeferredScriptText(el);
+          return;
+        }
+        if (typeAttr !== 'module') return;
+        const patched = rewriteStInternalModuleScript(raw);
+        if (patched !== null) {
+          el.textContent = patched;
+        }
+      };
+      if (node.nodeName === 'SCRIPT') {
+        patchOne(node as HTMLScriptElement);
+        return;
+      }
+      if ((node.nodeType === 1 || node.nodeType === 11) && 'querySelectorAll' in node) {
+        const scripts = (node as ParentNode).querySelectorAll('script');
+        scripts.forEach((s) => patchOne(s as HTMLScriptElement));
+      }
+    };
+    const origAppendChild = Node.prototype.appendChild;
+    const origInsertBefore = Node.prototype.insertBefore;
+    const origElementAppend = Element.prototype.append;
+    const origElementPrepend = Element.prototype.prepend;
+    Node.prototype.appendChild = function patchedAppendChild<T extends Node>(newChild: T): T {
+      patchInlineStModuleScriptsInNode(newChild);
+      return origAppendChild.call(this, newChild) as T;
+    };
+    Node.prototype.insertBefore = function patchedInsertBefore<T extends Node>(
+      newNode: T,
+      referenceNode: Node | null,
+    ): T {
+      patchInlineStModuleScriptsInNode(newNode);
+      return origInsertBefore.call(this, newNode, referenceNode) as T;
+    };
+    Element.prototype.append = function patchedElementAppend(...nodes: (Node | string)[]): void {
+      for (const n of nodes) {
+        if (typeof n === 'object' && n !== null) patchInlineStModuleScriptsInNode(n);
+      }
+      return origElementAppend.apply(this, nodes);
+    };
+    Element.prototype.prepend = function patchedElementPrepend(...nodes: (Node | string)[]): void {
+      for (const n of nodes) {
+        if (typeof n === 'object' && n !== null) patchInlineStModuleScriptsInNode(n);
+      }
+      return origElementPrepend.apply(this, nodes);
+    };
+
+    return () => {
+      Node.prototype.appendChild = origAppendChild;
+      Node.prototype.insertBefore = origInsertBefore;
+      Element.prototype.append = origElementAppend;
+      Element.prototype.prepend = origElementPrepend;
+    };
+  }, [hostDomModulePatchEnabled]);
+
+  const enabledManagedExtSig = useMemo(
+    () =>
+      (data?.managedExtensions ?? [])
+        .filter((e) => e.enabled)
+        .map((e) => `${e.id}:${e.version}:${e.sizeBytes}:${e.commitSha ?? ''}:${e.updatedAt ?? ''}`)
+        .join('|'),
+    [data?.managedExtensions],
+  );
+
+  // Load enabled managed native SillyTavern third-party extensions (single bundle or multi-file ESM graph) when host DOM mount is allowed
+  useEffect(() => {
+    const allExts = latestDataForProxyRef.current?.managedExtensions ?? [];
+    for (const ext of allExts) {
+      if (!ext.enabled) {
+        clearManagedExtAttempted(ext.id);
+        disposeManagedExtGraphs(ext.id);
+        removeManagedExtStyleTags(ext.id);
+      }
+    }
+    if (!hostMountEnabled) {
+      clearManagedExtAttempted();
+      disposeManagedExtGraphs();
+      removeManagedExtStyleTags();
+      return;
+    }
+    if (!enabledManagedExtSig) return;
+    const app = appRef.current;
+    if (!app) return;
+    ensureHostDomCompatShims();
+    const isExtStillDesired = (targetId: string): boolean => {
+      if (!managedExtMountedRef.current || !hostMountEnabledRef.current) return false;
+      const list = latestDataForProxyRef.current?.managedExtensions ?? [];
+      return list.some((item) => item.id === targetId && item.enabled);
+    };
+    const enabledList = allExts.filter((e) => e.enabled);
+    for (const ext of enabledList) {
+      const attemptKey = `${ext.id}:${ext.version}:${ext.sizeBytes}:${ext.commitSha ?? ''}:${ext.updatedAt ?? ''}`;
+      if (
+        managedExtLoadedRef.current.has(ext.id) ||
+        managedExtLoadingRef.current.has(ext.id) ||
+        managedExtAttemptedRef.current.has(attemptKey)
+      ) {
+        continue;
+      }
+      managedExtAttemptedRef.current.add(attemptKey);
+      managedExtLoadingRef.current.add(ext.id);
+      void (async () => {
+        try {
+          const res = await callAppTool(app, 'story_app_managed_extension', {
+            action: 'readModules',
+            id: ext.id,
+          });
+          if (!isExtStillDesired(ext.id)) {
+            return;
+          }
+          const sc = (res?.structuredContent ?? {}) as {
+            ok?: boolean;
+            entryJsFile?: string;
+            modules?: Record<string, string>;
+            css?: string;
+          };
+          if (res?.isError || !sc.ok || !sc.modules) {
+            throw new Error(`读取 ${ext.id} 模块包失败`);
+          }
+          if (sc.css) {
+            let existingStyle: HTMLStyleElement | null = null;
+            document.head
+              .querySelectorAll<HTMLStyleElement>('style[data-tavern-managed-ext]')
+              .forEach((el) => {
+                if (el.dataset.tavernManagedExt === ext.id) {
+                  existingStyle = el;
+                }
+              });
+            if (existingStyle) {
+              (existingStyle as HTMLStyleElement).textContent = sc.css;
+            } else {
+              const style = document.createElement('style');
+              style.dataset.tavernManagedExt = ext.id;
+              style.textContent = sc.css;
+              document.head.appendChild(style);
+            }
+          }
+          disposeManagedExtGraphs(ext.id);
+          const executed = await executeManagedExtensionModuleGraph(
+            { id: ext.id, jsFile: sc.entryJsFile || ext.jsFile },
+            sc.modules,
+            window.location.origin,
+          );
+          if (!isExtStillDesired(ext.id)) {
+            executed.dispose();
+            removeManagedExtStyleTags(ext.id);
+            return;
+          }
+          managedExtGraphCleanupsRef.current.set(ext.id, executed.dispose);
+          managedExtLoadedRef.current.add(ext.id);
+          setLoadedManagedExtIds((prev) => (prev.includes(ext.id) ? prev : [...prev, ext.id]));
+          setManagedExtErrors((prev) => {
+            if (!(ext.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[ext.id];
+            return next;
+          });
+          void eventSource.emit(ST_EVENT_TYPES.APP_READY);
+        } catch (err) {
+          if (isExtStillDesired(ext.id)) {
+            setManagedExtErrors((prev) => ({ ...prev, [ext.id]: err instanceof Error ? err.message : String(err) }));
+          }
+        } finally {
+          managedExtLoadingRef.current.delete(ext.id);
+        }
+      })();
+    }
+  }, [
+    hostMountEnabled,
+    enabledManagedExtSig,
+    clearManagedExtAttempted,
+    disposeManagedExtGraphs,
+    removeManagedExtStyleTags,
+    eventSource,
+  ]);
+
+  useEffect(() => {
+    if (!hostMountEnabled || tab !== 'chat') {
+      setExtMenuHasItems(false);
+      setExtMenuOpen(false);
+      return;
+    }
+    const el = extMenuRef.current;
+    if (!el) return;
+    const sync = () => {
+      const hasItems = el.childElementCount > 0 || Boolean(el.textContent?.trim());
+      setExtMenuHasItems(hasItems);
+      if (!hasItems) setExtMenuOpen(false);
+    };
+    sync();
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(sync);
+    observer.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => observer.disconnect();
+  }, [hostMountEnabled, tab]);
 
   const cardRegexRevision = activeCard?.regexRevision;
 
@@ -1842,6 +3847,7 @@ export function AppView() {
     worldbookCacheRef.current.clear();
   }, [cardKey]);
   useEffect(() => { setButtonOverrides(new Map()); }, [enabledHelperSig, data?.config.userName]);
+  useEffect(() => { setScriptWorldInfoSort(null); }, [cardKey, enabledHelperSig]);
 
   // Extract enabled SillyTavern `#chat .mes .mes_text` prose-beautifier scripts for FloorRenderer
   const activeProseBeautifierScripts = useMemo(() => {
@@ -2375,12 +4381,17 @@ export function AppView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cardKey]);
 
-  const handleScriptError = useCallback((scriptName: string, message: string) => {
+  const handleScriptError = useCallback((scriptName: string, message: string, detail?: string) => {
     setScriptErrors((prev) => {
-      const exists = prev.some((e) => e.scriptName === scriptName && e.message === message);
-      if (exists) return prev;
+      const idx = prev.findIndex((e) => e.scriptName === scriptName && e.message === message);
+      if (idx >= 0) {
+        if (!detail || prev[idx].detail) return prev;
+        const next = prev.slice();
+        next[idx] = { ...prev[idx], detail };
+        return next;
+      }
       return [
-        { scriptName, message, at: new Date().toLocaleTimeString() },
+        { scriptName, message, ...(detail ? { detail } : {}), at: new Date().toLocaleTimeString() },
         ...prev,
       ].slice(0, 10);
     });
@@ -2411,6 +4422,72 @@ export function AppView() {
     return groups;
   }, [activePreset, presetSearch]);
 
+  if (companionMode && companionNeedsPair) {
+    const submitPair = async (e: React.FormEvent) => {
+      e.preventDefault();
+      const client = appRef.current;
+      if (!(client instanceof CompanionAppClient) || companionPairingBusy) return;
+      setCompanionPairingBusy(true);
+      setCompanionPairError('');
+      try {
+        const res = await client.pairWithCode(companionPairDraft);
+        if (!res.ok) {
+          setCompanionPairError(res.error ?? '配对失败，请核对电脑端密钥');
+          return;
+        }
+        if (typeof res.desktopRelayOnline === 'boolean') {
+          setCompanionDesktopOnline(res.desktopRelayOnline);
+        }
+        setCompanionPairDraft('');
+        setCompanionNeedsPair(false);
+        await client.connect();
+        await callTool('story_app_bootstrap', {});
+      } catch (err) {
+        setCompanionPairError(`配对失败: ${String(err)}`);
+      } finally {
+        setCompanionPairingBusy(false);
+      }
+    };
+    return (
+      <div className="app-shell is-companion-web companion-pair-screen">
+        <form className="card-box companion-pair-box" onSubmit={(e) => void submitPair(e)}>
+          <div className="row" style={{ justifyContent: 'flex-start', gap: 10 }}>
+            <img src="/icon.svg" alt="TavernInAGY" style={{ width: 38, height: 38, borderRadius: 8 }} />
+            <div>
+              <strong style={{ fontSize: 17 }}>TavernInAGY · 手机伴侣</strong>
+              <div className="muted" style={{ fontSize: 12 }}>ChaCha20-Poly1305 端到端加密通道</div>
+            </div>
+          </div>
+          {companionPairError && (
+            <div className="companion-alert-error" role="alert">
+              {companionPairError}
+            </div>
+          )}
+          <div className="muted" style={{ fontSize: 13, lineHeight: 1.6 }}>
+            请用手机扫描电脑端「状态与设置 → 外部连接 → 手机伴侣」的二维码一键连接，或手动输入 8 位数字配对码（仅首次需要，配对后自动记住 30 天）：
+          </div>
+          <input
+            className="input companion-pair-input"
+            type="text"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            placeholder="例如 4829-1736"
+            value={companionPairDraft}
+            disabled={companionPairingBusy}
+            onChange={(e) => setCompanionPairDraft(e.currentTarget.value)}
+            required
+          />
+          <button type="submit" className="btn btn-primary" disabled={companionPairingBusy}>
+            {companionPairingBusy ? '正在加密握手...' : '建立加密连接'}
+          </button>
+          <div className="muted" style={{ fontSize: 11, lineHeight: 1.5 }}>
+            密钥仅在本地用于加密与 HMAC 握手，不会以明文发送到网络。
+          </div>
+        </form>
+      </div>
+    );
+  }
+
   if (!data || data.panelPreview) {
     return (
       <div className="app-shell">
@@ -2432,7 +4509,7 @@ export function AppView() {
   );
 
   const runtimeFrontend = needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend;
-  const panelScope = data.config.allowHostDomHelperMount && activeCard && runtimeFrontend?.helperScripts.length
+  const panelScope = hostMountEnabled && activeCard && runtimeFrontend?.helperScripts.length
     ? JSON.stringify([enabledHelperSig, slotKey, runtimeRevision, data.config.userName])
     : undefined;
   const enableRegexBeautify = data.config.enableRegexBeautify !== false;
@@ -2526,7 +4603,7 @@ export function AppView() {
       : (data.scopedVariables ?? scopedVarsRef.current);
 
   return (
-    <div className="app-shell" style={shellStyle}>
+    <div className={`app-shell${companionMode ? ' is-companion-web' : ''}`} style={shellStyle}>
       {helperNotice && (
         <dialog ref={noticeDialog} aria-label="卡片提示" className="card-box helper-notice" onClose={() => setHelperNotice('')}>
           <p>{helperNotice}</p>
@@ -2587,14 +4664,18 @@ export function AppView() {
           </div>
         </dialog>
       )}
+      <div id="form_sheld" style={{ display: 'contents' }} />
+      {hostMountEnabled && <div id="sheld" style={{ display: 'contents' }} />}
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
+        onRestartRequested={() => setRuntimeRevision((r) => r + 1)}
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
         frontend={runtimeFrontend}
         panelScope={panelScope}
         onScriptButtonsSync={handleButtonsSync}
+        onWorldInfoSortSync={handleWorldInfoSortSync}
         onApiProxy={handleApiProxy}
         onHelperControl={handleHelperControl}
         onExportFile={handleExportFile}
@@ -2615,6 +4696,42 @@ export function AppView() {
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
       />
+      {companionMode ? (
+        <CompanionMobileHeader
+          tab={tab}
+          onSelectTab={setTab}
+          cardName={activeCard ? activeCard.name : 'TavernInAGY'}
+          avatarDataUrl={activeCard?.avatarDataUrl}
+          rpEnabled={data.config.enabled}
+          desktopOnline={companionDesktopOnline}
+          turnCount={data.storyTurns?.length ?? 0}
+          cardCount={data.cards.length}
+          userName={data.config.userName || 'User'}
+          presetCount={data.presets.length}
+          lorebookCount={data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)}
+          memoryActive={Boolean(
+            data.config.memoryPlugin?.enabled ||
+              data.tableDbStatus?.config.enabled ||
+              data.tableDbStatus?.plotPlannerEffectivelyActive,
+          )}
+          onRefresh={() => {
+            if (tab === 'personas') setPersonaRefresh((n) => n + 1);
+            void callTool('story_app_bootstrap', {});
+          }}
+          onToggleRp={() => {
+            void callTool('story_app_update_config', { enabled: !data.config.enabled });
+          }}
+          onLogout={
+            appRef.current instanceof CompanionAppClient
+              ? () => {
+                  if (appRef.current instanceof CompanionAppClient) {
+                    void appRef.current.logout();
+                  }
+                }
+              : undefined
+          }
+        />
+      ) : (
       <div className="header">
         <div className="header-title">
           {activeCard?.avatarDataUrl ? (
@@ -2657,6 +4774,7 @@ export function AppView() {
           </button>
         </div>
       </div>
+      )}
 
       {(() => {
         if (dismissedVersionWarning) return null;
@@ -2704,6 +4822,7 @@ export function AppView() {
           <button className="btn btn-xs" onClick={() => setNewOrigins([])} aria-label="关闭资源域名提示">关闭</button>
         </aside>
       )}
+      {!companionMode && (
       <div className="tabs">
         <button className={`tab-btn ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
           正文<span className="tab-extra"> ({data.storyTurns?.length ?? 0})</span>
@@ -2728,6 +4847,7 @@ export function AppView() {
           <span className="tab-extra">状态与</span>设置
         </button>
       </div>
+      )}
 
       {tab === 'chat' && (
         <>
@@ -2968,12 +5088,66 @@ export function AppView() {
             {visible.fullEntries.map(({ turn: t, includeUserFull }, idx, arr) => {
               const isEditing = editingTurnId === t.turnId;
               const depth = arr.length - 1 - idx;
+              const userDisplayName = t.userName || data.config.legacyUserName || data.config.userName || 'User';
+              const displayRegexList = data.activeDisplayRegexScripts ?? [];
+              const userText = t.userMessage ?? '';
+              const userRegexHit =
+                includeUserFull &&
+                enableRegexBeautify &&
+                userText.length > 0 &&
+                userDisplayRegexScripts.length > 0 &&
+                applyRegexScripts(userText, userDisplayRegexScripts, {
+                  placement: 1,
+                  target: 'display',
+                  depth,
+                  macroCtx: {
+                    char: activeCard?.name ?? '角色',
+                    user: userDisplayName,
+                    vars: {},
+                    statData: floorStatMap.get(t.turnId) ?? data.statData ?? {},
+                  },
+                }) !== userText;
               return (
                 <React.Fragment key={t.turnId}>
                   {includeUserFull && (
                     <div className="user-bubble">
-                      <span className="muted">{t.userName || data.config.legacyUserName || data.config.userName || 'User'}：</span>
-                      {t.userMessage}
+                      <span className="muted">{userDisplayName}：</span>
+                      {userRegexHit ? (
+                        <FloorRenderer
+                          cardContext={floorCardContext}
+                          onApiProxy={handleApiProxy}
+                          onHelperControl={handleHelperControl}
+                          onExportFile={handleExportFile}
+                          narrative={userText}
+                          placement={1}
+                          messageId={t.index}
+                          depth={depth}
+                          regexScripts={displayRegexList}
+                          enableRegex={enableRegexBeautify}
+                          allowSandboxIframe={depth < Math.min(10, recent.fullEntries.length)}
+                          widgetsReady
+                          unknownTagMode="keep"
+                          charName={activeCard?.name ?? '角色'}
+                          userName={userDisplayName}
+                          statData={floorStatMap.get(t.turnId) ?? data.statData ?? {}}
+                          scopedVariables={activeScopedVars}
+                          storyTurns={turnsWithCachedStat}
+                          worldbookNames={frontend?.worldbookNames}
+                          charWorldbookName={activeCard?.charWorldbookName || frontend?.charWorldbookName}
+                          onSendMessage={sendTextToChat}
+                          onSetInput={(txt) => {
+                            composerTextRef.current = txt;
+                            setComposerText(txt);
+                            setStatusMsg('已将内容填入下方输入框');
+                          }}
+                          onUpdateStatData={handleSilentStatUpdate}
+                          onGetWorldbook={handleGetWorldbook}
+                          onReplaceWorldbook={handleReplaceWorldbook}
+                          onMutateMessages={handleMutateMessages}
+                        />
+                      ) : (
+                        t.userMessage
+                      )}
                     </div>
                   )}
                   {!t.userOnly && <div className="story-paper">
@@ -3120,7 +5294,7 @@ export function AppView() {
         {/* Keep the mount alive across tabs. A stage change discards the whole subtree. */}
         {panelScope && (
           <div key={panelScope} id="chat" className="st-compat-chat-host">
-            <div className="mes" {...{ is_user: 'false', is_system: 'false', ch_name: activeCard?.name }}>
+            <div className="mes" {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name }}>
               <div className="mes_block">
                 <div className="mes_text" hidden>
                   {extractLatestImageUrls(panelNarrative)
@@ -3134,8 +5308,22 @@ export function AppView() {
       </div>}
       {tab === 'chat' && (
         <>
-          <div className="composer-dock">
-            <div className="script-shortcuts">
+          <div id="send_form" className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
+            <div id="qr--bar" className="script-shortcuts">
+              {hostMountEnabled && (
+                <button
+                  type="button"
+                  id="extensionsMenuButton"
+                  className="btn btn-xs"
+                  title="打开宿主扩展菜单 (#extensionsMenu)"
+                  aria-expanded={extMenuOpen}
+                  hidden={!extMenuHasItems}
+                  style={extMenuHasItems ? undefined : { display: 'none' }}
+                  onClick={() => setExtMenuOpen((v) => !v)}
+                >
+                  🧩 扩展菜单
+                </button>
+              )}
               {frontend?.helperScripts.flatMap(script => {
                 if (!script.enabled || script.button?.enabled === false || !script.id) return [];
                 const id = script.id;
@@ -3151,6 +5339,25 @@ export function AppView() {
                 ));
               })}
             </div>
+            {hostMountEnabled && (
+              <div
+                ref={extMenuRef}
+                id="extensionsMenu"
+                hidden={!extMenuOpen || !extMenuHasItems}
+                style={{
+                  display: extMenuOpen && extMenuHasItems ? 'flex' : 'none',
+                  flexDirection: 'column',
+                  gap: 4,
+                  padding: '6px 8px',
+                  marginBottom: 4,
+                  borderRadius: 6,
+                  border: '1px solid var(--border, rgba(128,128,128,.25))',
+                  background: 'var(--bg-card, rgba(0,0,0,.06))',
+                  maxHeight: 220,
+                  overflowY: 'auto',
+                }}
+              />
+            )}
             {generationReceipt?.scope === proxyScope && (
               <details className="muted">
                 <summary>最近一次副模型返回 · {generationReceipt.status ? `HTTP ${generationReceipt.status}` : '转发工具未返回'} · {generationReceipt.time}</summary>
@@ -3158,13 +5365,28 @@ export function AppView() {
               </details>
             )}
             <div className="composer-row">
+              {companionMode && (
+                <button
+                  type="button"
+                  className={`cm-tools-toggle ${mobileToolsOpen ? 'is-open' : ''}`}
+                  onClick={() => setMobileToolsOpen((v) => !v)}
+                  title={mobileToolsOpen ? '收起工具栏' : '展开存档 / 重Roll / 模式工具栏'}
+                  aria-label={mobileToolsOpen ? '收起工具栏' : '展开工具栏'}
+                  aria-expanded={mobileToolsOpen}
+                >
+                  {mobileToolsOpen ? '✕' : '⚙'}
+                </button>
+              )}
               <textarea
                 id="send_textarea"
                 ref={composerRef}
                 className="composer-input"
+                rows={companionMode ? 1 : undefined}
                 placeholder={
                   canMessage
-                    ? '请在本框内直接输入发送'
+                    ? companionMode
+                      ? '输入对话或行动...'
+                      : '请在本框内直接输入发送'
                     : readOnly
                       ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
                       : '请从已有对话打开酒馆侧栏以发送消息'
@@ -3178,6 +5400,7 @@ export function AppView() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
+                    setMobileToolsOpen(false);
                     sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
                   }
                 }}
@@ -3187,7 +5410,10 @@ export function AppView() {
                 className="btn btn-primary composer-send"
                 disabled={!canMessage || Boolean(pendingSend)}
                 style={{ opacity: composerText.trim() ? 1 : 0.65 }}
-                onClick={() => sendTextToChat(composerRef.current?.value ?? composerTextRef.current)}
+                onClick={() => {
+                  setMobileToolsOpen(false);
+                  sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
+                }}
               >
                 发送
               </button>
@@ -3318,12 +5544,15 @@ export function AppView() {
               </div>
             </div>
 
-            <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {statusMsg}
-            </div>
+            {!companionMode && (
+              <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {statusMsg}
+              </div>
+            )}
           </div>
         </>
       )}
+      {companionMode && <CompanionMobileToast message={statusMsg} />}
 
       <UserPersonas open={tab === 'personas'} request={requestPersonas} onSnapshot={onPersonaSnapshot}
         refresh={personaRefresh} pending={Boolean(pendingSend)} />
@@ -3351,9 +5580,11 @@ export function AppView() {
                 activeId={data.config.activeCardId}
                 activateDisabled={regexBusy || Boolean(pendingSend)}
                 deleteDisabled={regexBusy}
+                replaceDisabled={regexBusy || Boolean(pendingSend)}
                 loadAvatars={loadCardAvatars}
                 requestFavorites={requestCardFavorites}
                 onSelect={(id) => void callTool('story_app_update_config', { activeCardId: id })}
+                onReplace={(id, name, file) => void handleCardReplace(id, name, file)}
                 onDelete={(id) => void callTool('story_app_delete_asset', { kind: 'card', id })}
               />
 
@@ -3702,6 +5933,37 @@ export function AppView() {
                 </label>
               </div>
               <div className="row">
+                <span className="muted">条目排序</span>
+                <select
+                  className="input"
+                  aria-label="世界书条目排序"
+                  style={{ width: 'auto', minWidth: 180 }}
+                  value={effectiveWorldInfoSortOrder}
+                  disabled={worldInfoSortLocked}
+                  title={worldInfoSortLocked ? '已由助手脚本锁定排序方式' : undefined}
+                  onChange={(e) => {
+                    const next = normalizeWorldInfoSortOrder(e.target.value);
+                    setWorldInfoSortOrder(next);
+                    try {
+                      window.localStorage.setItem('tavern:worldInfoSortOrder', next);
+                    } catch {
+                      // ignore storage errors
+                    }
+                  }}
+                >
+                  {WORLD_INFO_SORT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                {worldInfoSortLocked && (
+                  <span className="badge" title="当前排序模式已由活跃助手脚本通过 #world_info_sort_order 桥接锁定">
+                    脚本已锁定
+                  </span>
+                )}
+              </div>
+              <div className="row">
                 <span className="muted">AGY 冷却去重窗口（轮）</span>
                 <input
                   type="number"
@@ -3738,7 +6000,16 @@ export function AppView() {
                   </button>
                   {showEmbeddedLore && (
                     <div className="st-prompt-list">
-                      {(activeCard.embeddedLorebookEntries ?? []).map(entry => {
+                      {sortWorldInfoItems(
+                        activeCard.embeddedLorebookEntries ?? [],
+                        effectiveWorldInfoSortOrder,
+                        (entry) => ({
+                          uid: entry.uid,
+                          order: entry.order,
+                          comment: entry.comment,
+                          displayIndex: entry.displayIndex,
+                        }),
+                      ).map(entry => {
                         const entryKey = entry.entryKey ?? entry.uid;
                         const entryName = entry.comment || `词条 #${entry.uid}`;
                         const selected = activeEmbeddedEdit?.entryKey === entryKey;
@@ -3813,6 +6084,7 @@ export function AppView() {
                     bookName={book.name}
                     summary={`共 ${book.entryCount} 条 · 常驻 ${book.constantCount} 条 · 深度 ${book.scanDepth}`}
                     active={active}
+                    sortOrder={effectiveWorldInfoSortOrder}
                     open={openExternalBookId === book.id}
                     onToggle={() => setOpenExternalBookId(id => id === book.id ? null : book.id)}
                     load={() => loadEditableWorldbook({ bookId: book.id })}
@@ -4491,6 +6763,14 @@ export function AppView() {
                   >
                     🧠 运行与存档
                   </button>
+                  {!companionMode && (
+                    <button
+                      className={`btn btn-xs ${stateSubTab === 'extensions' ? 'btn-primary' : ''}`}
+                      onClick={() => setStateSubTab('extensions')}
+                    >
+                      🧩 扩展与插件{hostMountEnabled ? ' ●' : ''}
+                    </button>
+                  )}
                   <button
                     className={`btn btn-xs ${stateSubTab === 'connect' ? 'btn-primary' : ''}`}
                     onClick={() => setStateSubTab('connect')}
@@ -4564,6 +6844,11 @@ export function AppView() {
                       {scriptErrors.map((err, idx) => (
                         <div key={idx} style={{ marginBottom: 4, wordBreak: 'break-word' }}>
                           <code>[{err.at}] {err.scriptName}</code>：{err.message}
+                          {err.detail && (
+                            <pre style={{ margin: '2px 0 0', padding: '4px 6px', fontSize: 11, opacity: 0.85, whiteSpace: 'pre-wrap', wordBreak: 'break-all', background: 'rgba(0,0,0,0.2)', borderRadius: 4 }}>
+                              {err.detail}
+                            </pre>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -4640,6 +6925,156 @@ export function AppView() {
                   return sc ?? null;
                 }}
               />
+
+              <RewriteSettings
+                config={data.config.rewriteEngine}
+                summary={data.rewriteSummary}
+                onUpdateConfig={async (patch, toast) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_rewrite_control', {
+                    action: 'updateConfig',
+                    ...patch,
+                  });
+                  const sc = res?.structuredContent as { config?: RewriteEngineSettings; summary?: RewriteSummary } | undefined;
+                  if (!res?.isError && sc) {
+                    setData((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            config: { ...prev.config, rewriteEngine: sc.config ?? prev.config.rewriteEngine },
+                            rewriteSummary: sc.summary ?? prev.rewriteSummary,
+                          }
+                        : prev,
+                    );
+                    if (toast) setStatusMsg(toast);
+                  }
+                }}
+                onImportRules={async (jsonText, filename) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  try {
+                    const res = await callAppTool(app, 'story_app_rewrite_control', {
+                      action: 'importRules',
+                      jsonText,
+                    });
+                    const sc = res?.structuredContent as { config?: RewriteEngineSettings; summary?: RewriteSummary } | undefined;
+                    if (!res?.isError && sc?.summary) {
+                      setData((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              config: { ...prev.config, rewriteEngine: sc.config ?? prev.config.rewriteEngine },
+                              rewriteSummary: sc.summary,
+                            }
+                          : prev,
+                      );
+                      setStatusMsg(`已导入词汇映射规则 ${filename}（${sc.summary.processorCount} 个处理器）`);
+                    } else {
+                      const errText = res?.content?.find((c) => c.type === 'text' && 'text' in c)?.text;
+                      setStatusMsg(errText ? `导入词汇映射规则失败：${errText}` : '导入词汇映射规则失败，请确认文件为有效 JSON');
+                    }
+                  } catch (err) {
+                    setStatusMsg(`导入词汇映射规则失败：${err instanceof Error ? err.message : String(err)}`);
+                  }
+                }}
+                onApplyNow={async (scope) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  try {
+                    const res = await callAppTool(app, 'story_app_rewrite_control', {
+                      action: scope === 'latest' ? 'applyLatestFloor' : 'applyAllFloors',
+                    });
+                    const sc = res?.structuredContent as { touchedFloors?: number; totalReplacements?: number } | undefined;
+                    if (!res?.isError && sc) {
+                      setStatusMsg(`词汇映射完成：净化 ${sc.touchedFloors ?? 0} 层，替换 ${sc.totalReplacements ?? 0} 处`);
+                      await callTool('story_app_bootstrap', {});
+                    } else {
+                      const errText = res?.content?.find((c) => c.type === 'text' && 'text' in c)?.text;
+                      setStatusMsg(errText ? `词汇映射执行失败：${errText}` : '词汇映射执行失败');
+                    }
+                  } catch (err) {
+                    setStatusMsg(`词汇映射执行失败：${err instanceof Error ? err.message : String(err)}`);
+                  }
+                }}
+              />
+                </>
+              )}
+
+              {!companionMode && stateSubTab === 'extensions' && (
+                <>
+                  <div className="card-box">
+                    <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <strong>🧩 扩展与宿主挂载总开关</strong>
+                      <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          {hostMountEnabled ? '已开启' : '已关闭'}
+                        </span>
+                        <label className="st-switch" title="扩展与宿主挂载总开关">
+                          <input
+                            type="checkbox"
+                            checked={hostMountEnabled}
+                            onChange={e => void callTool('story_app_update_config', { allowHostDomHelperMount: e.currentTarget.checked })}
+                          />
+                          <span className="st-slider" />
+                        </label>
+                      </div>
+                    </div>
+                    <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
+                      功能说明：一键控制原生 SillyTavern 前端扩展与角色卡助手脚本的宿主挂载能力（正文下方交互面板、扩展菜单与扩展设置槽）；关闭后将完全停用第三方扩展加载与宿主模块改写。
+                    </div>
+                    <div className="muted" style={{ marginTop: 4, lineHeight: 1.55 }}>
+                      性能提示：开启本开关本身几乎无额外开销；实际内存与帧率占用取决于你启用的扩展数量及扩展自身的复杂度，不需要时可随时一键关闭。
+                    </div>
+                  </div>
+
+                  <ManagedExtensionsSettings
+                    extensions={data.managedExtensions ?? []}
+                    hostMountEnabled={hostMountEnabled}
+                    loadedIds={loadedManagedExtIds}
+                    errors={managedExtErrors}
+                    updateChecks={managedExtUpdateChecks}
+                    busy={regexBusy || Boolean(data.panelPreview)}
+                    onImportFiles={importManagedExtensions}
+                    onInstallUrl={installManagedExtensionFromUrl}
+                    onCheckUpdates={checkManagedExtensionUpdates}
+                    onUpdateExtension={updateManagedExtension}
+                    onUpdateAll={updateAllManagedExtensions}
+                    onDelete={deleteManagedExtension}
+                    onToggle={async (id, enabled) => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      clearManagedExtAttempted(id);
+                      if (!enabled) {
+                        removeManagedExtStyleTags(id);
+                        setManagedExtErrors((prev) => {
+                          if (!(id in prev)) return prev;
+                          const next = { ...prev };
+                          delete next[id];
+                          return next;
+                        });
+                      }
+                      const res = await callAppTool(app, 'story_app_managed_extension', {
+                        action: 'toggle',
+                        id,
+                        enabled,
+                      });
+                      const sc = res?.structuredContent as { extensions?: ManagedExtensionInfo[] } | undefined;
+                      if (!res?.isError && sc?.extensions) {
+                        setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+                        setStatusMsg(enabled ? `已启用托管扩展 ${id}` : `已关闭托管扩展 ${id}（刷新侧栏后完全卸载）`);
+                      } else {
+                        const errText = res?.content?.find((c) => c.type === 'text' && 'text' in c)?.text;
+                        setStatusMsg(errText ? `切换托管扩展失败：${errText}` : '切换托管扩展失败');
+                      }
+                    }}
+                  />
+                  {hostMountEnabled && (
+                    <>
+                      <div id="extensions_settings" />
+                      <div id="extensions_settings2" />
+                    </>
+                  )}
                 </>
               )}
 
@@ -4647,8 +7082,8 @@ export function AppView() {
                 <>
               <div className="card-box">
                 <div className="row">
-                  <span className="muted">允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）</span>
-                  <label className="st-switch" title="允许卡片脚本转发自定义外部模型 API">
+                  <span className="muted">允许卡片脚本与托管 ST 扩展转发自定义外部模型 API（对话 / 向量 / 重排，仅使用你自填的第三方接口，不消耗 AGY 额度）</span>
+                  <label className="st-switch" title="允许卡片脚本与托管 ST 扩展转发自定义外部模型 API">
                     <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}
                       disabled={pendingProxySetting !== null}
                       onChange={async e => {
@@ -4660,38 +7095,70 @@ export function AppView() {
                     <span className="st-slider" />
                   </label>
                 </div>
-                <div className="row">
-                  <span className="muted">允许助手脚本在正文下方挂载交互面板（全局生效，仅在信任已启用的脚本时开启）</span>
-                  <label className="st-switch" title="允许助手脚本在正文下方挂载交互面板">
-                    <input type="checkbox" checked={Boolean(data.config.allowHostDomHelperMount)}
-                      onChange={e => void callTool('story_app_update_config', { allowHostDomHelperMount: e.currentTarget.checked })} />
-                    <span className="st-slider" />
-                  </label>
-                </div>
               </div>
 
-              <ImBridgeSettings
-                config={data.config.imBridge}
-                status={data.imBridgeStatus}
-                onSave={async (payload) => {
-                  const ok = await callTool('story_app_update_im_bridge', payload as Record<string, unknown>);
-                  if (ok) {
-                    setStatusMsg('外部 IM 双向通道配置已保存');
-                  }
-                }}
-                onTestSend={async () => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_im_test_send', {});
-                  const sc = res?.structuredContent as
-                    | { ok?: boolean; detail?: string; imBridgeStatus?: ImBridgeStatusSummary }
-                    | undefined;
-                  if (sc?.imBridgeStatus) {
-                    setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
-                  }
-                  setStatusMsg(sc?.detail ? `IM 测试：${sc.detail}` : res?.isError ? 'IM 测试发送失败' : 'IM 测试发送成功');
-                }}
-              />
+              {!companionMode ? (
+                <>
+                  <CompanionWebSettings
+                    config={data.config.companionWeb}
+                    status={data.companionWebStatus}
+                    relayAuthorized={relayAuthorized}
+                    onSave={async (patch) => {
+                      const ok = await callTool('story_app_update_companion_web', patch as Record<string, unknown>);
+                      if (ok) {
+                        setStatusMsg(
+                          patch.enabled === false
+                            ? '手机伴侣（PWA）服务已关闭'
+                            : '手机伴侣（PWA）配置已更新',
+                        );
+                      }
+                    }}
+                    onRotateSecret={async () => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_rotate_companion_secret', {});
+                      const sc = res?.structuredContent as
+                        | { companionWebStatus?: CompanionWebStatusSummary }
+                        | undefined;
+                      if (sc?.companionWebStatus) {
+                        setData((prev) =>
+                          prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev,
+                        );
+                      }
+                      setStatusMsg('配对码已重置，旧设备登录会话已全部失效');
+                    }}
+                  />
+
+                  <ImBridgeSettings
+                    config={data.config.imBridge}
+                    status={data.imBridgeStatus}
+                    onSave={async (payload) => {
+                      const ok = await callTool('story_app_update_im_bridge', payload as Record<string, unknown>);
+                      if (ok) {
+                        setStatusMsg('外部 IM 双向通道配置已保存');
+                      }
+                    }}
+                    onTestSend={async () => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_im_test_send', {});
+                      const sc = res?.structuredContent as
+                        | { ok?: boolean; detail?: string; imBridgeStatus?: ImBridgeStatusSummary }
+                        | undefined;
+                      if (sc?.imBridgeStatus) {
+                        setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
+                      }
+                      setStatusMsg(sc?.detail ? `IM 测试：${sc.detail}` : res?.isError ? 'IM 测试发送失败' : 'IM 测试发送成功');
+                    }}
+                  />
+                </>
+              ) : (
+                <div className="card-box">
+                  <div className="muted">
+                    手机伴侣连接、配对码与外部 IM 密钥配置仅支持在电脑端 Antigravity 侧边栏中修改。
+                  </div>
+                </div>
+              )}
                 </>
               )}
 

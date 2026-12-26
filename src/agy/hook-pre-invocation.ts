@@ -1,6 +1,12 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature } from '../core/user-personas.js';
-import { beginTurnHandoff, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import { beginTurnHandoff, clearPlotHandoff, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import {
+  clearRpRelayLease,
+  issueRpRelayLease,
+  rejectUnboundRelayPane,
+  verifyRelayPaneFromRpTurn,
+} from '../core/relay-lease.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import {
   assemblePreInvocation,
@@ -11,7 +17,8 @@ import {
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
-import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { buildStoryInput, choiceNumber, cleanAssistantHistory, recentStoryMessages, withSelectedAction } from '../core/story-input.js';
+import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
 import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
 import {
   resolveDirectorSubagentTypes,
@@ -39,7 +46,7 @@ import {
   PLOT_PROMPT_MARKER,
   popAndBuildNextSubagentJob,
 } from './analyzer-runner.js';
-import { extractWaveOptions, hasConversationTranscriptLayout, measureConversationContextTokens, readLastUserInputStamp, readRecentTranscriptTexts, resolveConversationTranscriptPath } from './transcript-reader.js';
+import { extractWaveOptions, hasConversationTranscriptLayout, measureConversationContextTokens, readLastUserInputStamp, readRecentTranscriptMessages, resolveConversationTranscriptPath } from './transcript-reader.js';
 import {
   clearAllLeases,
   computeLeaseContentKey,
@@ -48,6 +55,7 @@ import {
   evaluateLease,
   formatLeaseRetire,
   formatLeaseWakeUp,
+  isLeaseOwnedByWindow,
   resolveLeasePolicy,
 } from '../core/writer-lease.js';
 import type { HookOutput } from './hook-session-start.js';
@@ -56,6 +64,7 @@ import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
 
 export interface PreInvocationInput {
   conversationId?: string;
+  rootConversationId?: string;
   lastUserInput?: string;
   transcriptPath?: string;
   invocationNum?: number;
@@ -77,7 +86,7 @@ const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎(?: \[([0
  * even in a window opened before that definition was installed.
  */
 const PROGRESS_NOTE_HINT =
-  ' If you post a progress note in the main window while waiting, write it warm and playful — one emoji at the start and a cute ending such as `喵～` (for example `🎨 正在进行剧情规划喵～，请稍等一下下～`) — and leave out internals: no ids (jobId, turnId), no tool, agent or type names (story-writer-enhanced, story-plot-planner, send_message, pullAnalyzerJob, story_update_state), no tags (PLOT_READY, PENDING_ANALYSIS …), no file paths.';
+  ' If you post a progress note in the main window, emit it ONLY once right alongside the `invoke_subagent` / `send_message` call, and after the tool returns end the turn silently with no visible text (never repeat or post a second progress note while waiting). Write it warm and playful — one emoji at the start and a cute ending such as `喵～` (for example `🎨 正在进行剧情规划喵～，请稍等一下下～`) — and leave out internals: no ids (jobId, turnId), no tool, agent or type names (story-writer-enhanced, story-plot-planner, send_message, pullAnalyzerJob, story_update_state), no tags (PLOT_READY, PENDING_ANALYSIS …), no file paths.';
 
 function isSidePanePlaceholder(text: string): boolean {
   return SIDE_PANE_PLACEHOLDER_RE.test(text.trim());
@@ -118,32 +127,71 @@ export function handlePreInvocation(
       const sharedOnUnbind = convId === 'default' ? session : storage.getSession('default');
       if (sharedOnUnbind.activeRpConversationId === convId || convId === 'default') {
         if (sharedOnUnbind.activeRpConversationId === convId) sharedOnUnbind.activeRpConversationId = undefined;
+        clearRpRelayLease(sharedOnUnbind);
         clearTurnHandoff(sharedOnUnbind);
+        clearPlotHandoff(sharedOnUnbind);
         // Leaving RP mode retires every leased subagent: its cached context must not survive the
         // window it was opened for.
         clearAllLeases(sharedOnUnbind);
         storage.saveSession(sharedOnUnbind);
       }
     } else {
+      const rpStepStamp = readLastUserInputStamp(payload.transcriptPath);
+      const isFollowUpRpInvocation =
+        Boolean(rpStepStamp && session.lastRpBindStepStamp === rpStepStamp) ||
+        (typeof payload.invocationNum === 'number' && payload.invocationNum > 1);
       session.rpModeActive = true;
+      if (rpStepStamp) {
+        session.lastRpBindStepStamp = rpStepStamp;
+      }
       storage.saveSession(session);
       // Clear any orphaned side-pane staged input left behind from an unbound window
       // and publish activeRpConversationId so the external IM sidecar can target this RP window.
+      // Only issue a fresh relay lease on the first invocation of a `/rp` turn; follow-up
+      // invocations (e.g. after `read_file` or `story_open_panel`) must NEVER rotate the token
+      // that `story_open_panel` just handed to the RP side-pane.
       const sharedOnBind = convId === 'default' ? session : storage.getSession('default');
       let dirtyShared = false;
-      if (convId !== 'default' && sharedOnBind.activeRpConversationId !== convId) {
-        sharedOnBind.activeRpConversationId = convId;
+      if (!isFollowUpRpInvocation) {
+        issueRpRelayLease(sharedOnBind);
         dirtyShared = true;
+      }
+      if (convId !== 'default') {
+        // A new /rp owner supersedes the old handoff even before its first story turn.
+        // Keep lastIssuedCommitId as a stale-id guard and preserve unrelated archive jobs.
+        const owner = sharedOnBind.directorOriginConversationId || sharedOnBind.activeRpConversationId;
+        if (owner && owner !== convId) {
+          clearTurnHandoff(sharedOnBind);
+          clearPlotHandoff(sharedOnBind);
+          dirtyShared = true;
+        }
+        if (sharedOnBind.activeRpConversationId !== convId) {
+          sharedOnBind.activeRpConversationId = convId;
+          dirtyShared = true;
+        }
+        // Drop leases owned by a different root window so this window never wakes or kills them.
+        if (sharedOnBind.writerLease && !isLeaseOwnedByWindow(sharedOnBind.writerLease, convId)) {
+          sharedOnBind.writerLease = undefined;
+          dirtyShared = true;
+        }
+        if (sharedOnBind.plannerLease && !isLeaseOwnedByWindow(sharedOnBind.plannerLease, convId)) {
+          sharedOnBind.plannerLease = undefined;
+          dirtyShared = true;
+        }
       }
       if (
         sharedOnBind.stagedSidePaneInput ||
         sharedOnBind.stagedSidePaneInputAt ||
+        sharedOnBind.stagedPaneId ||
+        sharedOnBind.stagedCompanionId ||
         sharedOnBind.stagedScriptPrompts ||
         sharedOnBind.stagedScriptPromptsAt
       ) {
         sharedOnBind.stagedSidePaneInput = undefined;
         sharedOnBind.stagedSidePaneInputAt = undefined;
         sharedOnBind.stagedSubmissionId = undefined;
+        sharedOnBind.stagedPaneId = undefined;
+        sharedOnBind.stagedCompanionId = undefined;
         sharedOnBind.stagedScriptPrompts = undefined;
         sharedOnBind.stagedScriptPromptsAt = undefined;
         dirtyShared = true;
@@ -224,12 +272,14 @@ export function handlePreInvocation(
       return { injectSteps: chunks.map((chunk) => ({ systemMessage: { systemMessage: chunk } })) };
     };
     if (shared.plannerLease?.conversationId === convId && (isWakeForActiveTurn || isHostBoundLeasedPlanner)) {
+      if (!isLeaseOwnedByWindow(shared.plannerLease, payload.rootConversationId)) return {};
       // Pops this turn's plot job (the director enqueued it at the front of the queue); once the
       // queue is empty — later model calls of the same turn — nothing is injected again.
       const rescued = popAndBuildNextSubagentJob(storage, { conversationId: convId });
       return rescued ? inject(rescued.systemMessage) : {};
     }
     if (shared.writerLease?.conversationId === convId && (isWakeForActiveTurn || isHostBoundLeasedWriter)) {
+      if (!isLeaseOwnedByWindow(shared.writerLease, payload.rootConversationId)) return {};
       if (shared.lastDeltaPullTurnId === activeTurnId) return {};
       const delta = buildTurnDelta({
         storage,
@@ -291,14 +341,31 @@ export function handlePreInvocation(
     storage.saveSession(session);
   }
   if (!session.rpModeActive && (config.directorMode || !config.statelessPerTurn)) {
-    // Discard orphaned side-pane staged input if triggered from an unbound window so it can never hijack a later turn
+    // Discard orphaned side-pane staged input if triggered from an unbound window so it can never hijack a later turn,
+    // and disqualify that pane from acting as a Companion/IM relay so coding windows can never steal phone turns.
+    // Match submissionId when present so a stale placeholder from an unbound window can never ban or wipe a newer RP turn.
+    const unboundPlaceholder = SIDE_PANE_PLACEHOLDER_RE.exec(lastUserInput);
+    const unboundSubmissionId = unboundPlaceholder?.[1];
+    const matchesCurrentStage =
+      !unboundSubmissionId ||
+      !shared.stagedSubmissionId ||
+      unboundSubmissionId === shared.stagedSubmissionId;
     if (
-      isSidePanePlaceholder(lastUserInput) &&
-      (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt || shared.stagedScriptPrompts || shared.stagedScriptPromptsAt)
+      unboundPlaceholder &&
+      matchesCurrentStage &&
+      (shared.stagedSidePaneInput ||
+        shared.stagedSidePaneInputAt ||
+        shared.stagedPaneId ||
+        shared.stagedCompanionId ||
+        shared.stagedScriptPrompts ||
+        shared.stagedScriptPromptsAt)
     ) {
+      rejectUnboundRelayPane(shared, shared.stagedPaneId, shared.stagedCompanionId);
       shared.stagedSidePaneInput = undefined;
       shared.stagedSidePaneInputAt = undefined;
       shared.stagedSubmissionId = undefined;
+      shared.stagedPaneId = undefined;
+      shared.stagedCompanionId = undefined;
       shared.stagedScriptPrompts = undefined;
       shared.stagedScriptPromptsAt = undefined;
       storage.saveSession(shared);
@@ -315,8 +382,11 @@ export function handlePreInvocation(
   // A late or canceled sidebar wakeup must never pick up a newer staged message.
   if (submissionId && (!config.directorMode || !hasFreshStagedInput)) return {};
   const inputHash = hashText(lastUserInput);
+  const currentUserStepStamp = readLastUserInputStamp(payload.transcriptPath);
+  const newUserStep = Boolean(currentUserStepStamp && session.lastDispatchedUserStep &&
+    currentUserStepStamp !== session.lastDispatchedUserStep);
   if (
-    session.lastUserInputHash === inputHash &&
+    !newUserStep && session.lastUserInputHash === inputHash &&
     typeof payload.invocationNum === 'number' &&
     payload.invocationNum > 1
   ) {
@@ -327,7 +397,6 @@ export function handlePreInvocation(
   // story-writer subagent per turn. Never inject RP prose/lore into the main window; cache the user input
   // with a 5-min TTL so the spawned story-writer subagent's SessionStart unlocks and injects full context.
   if (config.directorMode) {
-    const currentUserStepStamp = readLastUserInputStamp(payload.transcriptPath);
     const isFromSidePanePlaceholder = Boolean(placeholder);
 
     // 1. Exact same-turn deduplication via transcript USER_INPUT step stamp:
@@ -359,7 +428,7 @@ export function handlePreInvocation(
     // - On reactive wakeup after commit or post-commit kill-tool return (within 30s and no fresh stage),
     //   return {} cleanly.
     const sameInputAsLast = session.lastUserInputHash === inputHash;
-    if (sameInputAsLast && !hasFreshStagedInput) {
+    if (!newUserStep && sameInputAsLast && !hasFreshStagedInput) {
       if (shared.directorTurnState === 'dispatched' &&
           Date.now() - (shared.lastTurnPersona?.startedAt ?? shared.pendingDirectorInputAt ?? 0) <= 300_000) {
         return {};
@@ -435,7 +504,7 @@ export function handlePreInvocation(
             {
               systemMessage: {
                 systemMessage:
-                  `[Story Director · Analysis Router] There are ${freshBgQueue.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then reply with a concise 1-line summary.`,
+                  `[Story Director · Analysis Router] There are ${freshBgQueue.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then reply with a concise 1-line summary.${PROGRESS_NOTE_HINT}`,
               },
             },
           ],
@@ -476,15 +545,27 @@ export function handlePreInvocation(
         shared.stagedScriptPrompts.length > 0 &&
         Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
       shared.pendingDirectorScriptPrompts = hasFreshScriptPrompts ? shared.stagedScriptPrompts : undefined;
+      verifyRelayPaneFromRpTurn(shared, shared.stagedPaneId);
+      shared.stagedPaneId = undefined;
+      shared.stagedCompanionId = undefined;
     } else if (isFromSidePanePlaceholder) {
       // P0-3 guard: an orphaned/expired side-pane placeholder must NEVER be treated as literal story input
       return {};
     } else {
       // User typed a real message directly in the main chatbox: never let stale stagedSidePaneInput hijack it
-      if (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt || shared.stagedScriptPrompts || shared.stagedScriptPromptsAt) {
+      if (
+        shared.stagedSidePaneInput ||
+        shared.stagedSidePaneInputAt ||
+        shared.stagedPaneId ||
+        shared.stagedCompanionId ||
+        shared.stagedScriptPrompts ||
+        shared.stagedScriptPromptsAt
+      ) {
         shared.stagedSidePaneInput = undefined;
         shared.stagedSidePaneInputAt = undefined;
         shared.stagedSubmissionId = undefined;
+        shared.stagedPaneId = undefined;
+        shared.stagedCompanionId = undefined;
         shared.stagedScriptPrompts = undefined;
         shared.stagedScriptPromptsAt = undefined;
       }
@@ -535,7 +616,15 @@ export function handlePreInvocation(
       .map((id) => storage.getLorebook(id))
       .filter((b): b is Lorebook => b !== null);
     const leaseContentKey = computeLeaseContentKey({ card, preset: leasePreset, lorebooks: leaseLorebooks });
+    const existingStoryTurns = (() => {
+      try {
+        return new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey);
+      } catch {
+        return [];
+      }
+    })();
     const existingLease = shared.writerLease;
+    const writerOwnedByThisWindow = isLeaseOwnedByWindow(existingLease, convId);
     const measuredContextTokens = existingLease
       ? measureConversationContextTokens(existingLease.conversationId)
       : 0;
@@ -561,13 +650,18 @@ export function handlePreInvocation(
         contentKey: leaseContentKey,
       }),
       servedFloorsHash: computeServedFloorsHash(
-        new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey),
+        existingStoryTurns,
         existingLease?.servedFloor ?? 0,
       ),
       measuredContextTokens,
+      rootConversationId: convId,
+      currentFloorCount: existingStoryTurns.length,
       conversationAlive: existingLease ? isConversationAlive(existingLease) : true,
     });
     const reuseWriter = leaseVerdict.usable && Boolean(existingLease);
+    // Only leases owned by THIS root window can be killed via manage_subagents; a stale lease from
+    // another window is discarded silently so the new window spawns a fresh subagent directly.
+    const retiredWriterLease = !reuseWriter && existingLease && writerOwnedByThisWindow ? existingLease : undefined;
     if (reuseWriter && existingLease) {
       // Rebind the leased writer to THIS turn. The reused writer must pull the per-turn delta
       // before it writes, so the binding remembers that requirement.
@@ -585,6 +679,8 @@ export function handlePreInvocation(
         ...existingLease,
         contextTokens: Math.max(existingLease.contextTokens ?? 0, measuredContextTokens),
         lastUsedAt: Date.now(),
+        pendingReuseTurnId: turnId,
+        pendingReuseFloorCount: existingStoryTurns.length,
       };
       storage.saveSession(shared);
     } else if (existingLease) {
@@ -596,13 +692,7 @@ export function handlePreInvocation(
     // ---- Story director schedule -----------------------------------------------------------
     // The director runs on a cycle (fixed interval in committed floors, or an adaptive interval it
     // chooses itself), not every turn like the old QRF planner.
-    const directorFloors = (() => {
-      try {
-        return new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey).length;
-      } catch {
-        return 0;
-      }
-    })();
+    const directorFloors = existingStoryTurns.length;
     const directorState = ensureDirectorState(storage.getStoryDirectorState(leaseStoryKey), directorFloors);
     const directorDue = plotPlannerActive && isDirectorDue(directorState, directorFloors);
 
@@ -610,6 +700,7 @@ export function handlePreInvocation(
     // The story director subagent is leased the same way as the writer; the background analyzer stays disposable.
     const plannerSubagentActive = plotPlannerActive && analyzerCfg.executor !== 'external_api';
     const existingPlannerLease = shared.plannerLease;
+    const plannerOwnedByThisWindow = isLeaseOwnedByWindow(existingPlannerLease, convId);
     const plannerMeasured = existingPlannerLease
       ? measureConversationContextTokens(existingPlannerLease.conversationId)
       : 0;
@@ -628,9 +719,12 @@ export function handlePreInvocation(
       }),
       servedFloorsHash: computeServedFloorsHash([], 0),
       measuredContextTokens: plannerMeasured,
+      rootConversationId: convId,
       conversationAlive: existingPlannerLease ? isConversationAlive(existingPlannerLease) : true,
     });
     const reusePlanner = plannerSubagentActive && plannerVerdict.usable && Boolean(existingPlannerLease);
+    const retiredPlannerLease =
+      !reusePlanner && existingPlannerLease && plannerOwnedByThisWindow ? existingPlannerLease : undefined;
     // Set only when the retired planner is not named by a two-stage subagent marker below: the
     // director still has to kill it (planner switched off, external_api executor, or no run this turn).
     let plannerRetireNote = '';
@@ -638,19 +732,19 @@ export function handlePreInvocation(
       // Forget it, so the next turn does not try to kill it twice.
       shared.plannerLease = undefined;
       storage.saveSession(shared);
-      if (!plannerSubagentActive || !shared.pendingDirectorInput || !directorDue) {
-        plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}.`;
+      if (retiredPlannerLease && (!plannerSubagentActive || !shared.pendingDirectorInput || !directorDue)) {
+        plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', retiredPlannerLease.conversationId)}.`;
       }
     }
 
     const writerStep = reuseWriter && existingLease
       ? `Reuse the running story-writer subagent for this turn: send_message(Recipient="${existingLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('writer', turnId))}), wait for its reply, and reply with only the 1-line floor index. Do NOT kill it — the plugin retires it once it served too many turns or grew past its context budget.`
-      : existingLease
-        ? `The previous story-writer subagent is spent: first ${formatLeaseRetire('writer', existingLease.conversationId)}, then delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, and reply with only the 1-line floor index.`
+      : retiredWriterLease
+        ? `The previous story-writer subagent is spent: first ${formatLeaseRetire('writer', retiredWriterLease.conversationId)}, then delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, and reply with only the 1-line floor index.`
         : `Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, and reply with only the 1-line floor index. Keep this writer alive for the following turns; the plugin retires it automatically.`;
     const routerHeader = reuseWriter
       ? '[Story Director · Turn Router · Reuse]'
-      : existingLease
+      : retiredWriterLease
         ? '[Story Director · Turn Router · Replace]'
         : '[Story Director · Turn Router]';
 
@@ -682,10 +776,22 @@ export function handlePreInvocation(
         inputHash: hashText(shared.pendingDirectorInput),
         runFloor: directorFloors,
       });
+      if (reusePlanner && existingPlannerLease) {
+        const latestShared = storage.getSession('default');
+        if (latestShared.plannerLease?.conversationId === existingPlannerLease.conversationId) {
+          latestShared.plannerLease = {
+            ...latestShared.plannerLease,
+            contextTokens: Math.max(latestShared.plannerLease.contextTokens ?? 0, plannerMeasured),
+            lastUsedAt: Date.now(),
+            pendingReuseTurnId: turnId,
+          };
+          storage.saveSession(latestShared);
+        }
+      }
       const plannerStep = reusePlanner && existingPlannerLease
         ? `Reuse the running story-plot-planner subagent: send_message(Recipient="${existingPlannerLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('planner', turnId))}), wait for its reply, and do NOT kill it — the plugin retires it automatically.`
-        : existingPlannerLease
-          ? `The previous story-plot-planner subagent is spent: first ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}, then dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), and wait for completion.`
+        : retiredPlannerLease
+          ? `The previous story-plot-planner subagent is spent: first ${formatLeaseRetire('planner', retiredPlannerLease.conversationId)}, then dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), and wait for completion.`
           : `Dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and keep it alive for the following turns; the plugin retires it automatically.`;
       return {
         injectSteps: [
@@ -718,7 +824,7 @@ export function handlePreInvocation(
 
   // Non-director same-turn deduplication via transcript USER_INPUT step stamp
   // prevents a 2nd PreInvocation injection right after story_commit_turn returns within the same user turn.
-  const nonDirectorUserStep = readLastUserInputStamp(payload.transcriptPath);
+  const nonDirectorUserStep = currentUserStepStamp;
   if (nonDirectorUserStep && session.lastDispatchedUserStep === nonDirectorUserStep) {
     return {};
   }
@@ -754,13 +860,13 @@ export function handlePreInvocation(
   // On a save change ignore its tail and rebuild from the selected JSONL instead.
   const loadedTurns = scopeSwitched ? new StoryLogStore(storage.rootDir).readTurns(storyKey) : undefined;
   if (loadedTurns) {
-    session.recentMessages = loadedTurns.slice(-10).flatMap(t => [t.userMessage, t.narrative].filter((x): x is string => Boolean(x)));
     session.injectedLorebookTurns = {};
     session.lastStateInjectedHash = '';
     session.lastFallbackMvuSignature = undefined;
   }
   // Defensively merge transcript texts with local recentMessages cache
-  const transcriptTexts = loadedTurns ? [] : readRecentTranscriptTexts(payload.transcriptPath, 30);
+  const transcript = loadedTurns ? [] : readRecentTranscriptMessages(payload.transcriptPath, 30);
+  const transcriptTexts = transcript.map(message => message.text);
   const latestOptions = extractWaveOptions(transcriptTexts);
   if (latestOptions.length > 0) {
     session.latestOptions = latestOptions;
@@ -812,59 +918,43 @@ export function handlePreInvocation(
     }
   }
 
-  const nextRecent = [...session.recentMessages, lastUserInput].slice(-20);
-  const scanMessages = transcriptTexts.length > 0
-    ? [...transcriptTexts.slice(-10), lastUserInput]
-    : nextRecent;
-
-  // Fallback: if SessionStart was missed (e.g. user selected card/preset after opening the window,
-  // or switched cards mid-session), inject the full SessionStart bundle right before L2/L3!
   const personaSignature = activePersonaSignature(config);
   const currentPresetId = preset?.id ?? '';
+  const needsStart = scopeSwitched || session.sessionStartPresetId !== currentPresetId ||
+    session.sessionStartPersonaSignature !== personaSignature;
+  const pendingFork = needsStart && pendingForkPeek?.cardId === card.id ? storage.consumePendingFork() : null;
+  const storyLog = new StoryLogStore(storage.rootDir);
+  // Ordinary non-director turns still use the host transcript without reading the entire save.
+  const selection = choiceNumber(lastUserInput);
+  const turns = pendingFork?.turns ?? loadedTurns ??
+    (needsStart || selection ? storyLog.readTurns(storyKey) : undefined);
+  const context = turns && buildStoryInput(turns, lastUserInput, config, card, storyKey);
+  let promptInput = context?.userInput ?? lastUserInput;
+  if (promptInput === lastUserInput && selection && !pendingFork && !turns?.length) {
+    const previous = [...transcript].reverse().find(message => message.assistant);
+    if (previous) promptInput = withSelectedAction(lastUserInput, undefined, previous.text);
+  }
+  if ((scopeSwitched || pendingFork) && context) session.recentMessages = recentStoryMessages(context.history, 10);
+  const nextRecent = [...session.recentMessages, promptInput].slice(-20);
+  const scanMessages = transcript.length && !pendingFork
+    ? [...transcript.slice(-10).map(m => m.assistant ? cleanAssistantHistory(m.text) : m.text).filter(Boolean), promptInput]
+    : nextRecent;
+
   let sessionStartPrefix = '';
-  if (
-    scopeSwitched ||
-    session.sessionStartPresetId !== currentPresetId ||
-    session.sessionStartPersonaSignature !== personaSignature
-  ) {
-    let resumedStoryBlock = '';
-    const storyLog = new StoryLogStore(storage.rootDir);
+  if (needsStart && context) {
     const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
-    // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
-    // to that card can still resume it. Consuming unconditionally silently destroyed the payload.
-    const pendingForkNow = storage.peekPendingFork();
-    const pendingFork =
-      pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
     if (pendingFork) {
       session.state = { ...session.state, ...pendingFork.state };
-      if (pendingFork.statData) {
-        session.statData = { ...pendingFork.statData };
-      }
-      resumedStoryBlock = storyLog.formatForForkResume(
-        pendingFork.turns,
-        card.name,
-        config.legacyUserName || config.userName || 'User',
-        {
-          maxContextTokens: 150_000,
-          memoryPlugin: config.memoryPlugin,
-        },
-        activeRegexScripts,
-      );
-    } else {
-      const existingTurns = loadedTurns ?? storyLog.readTurns(storyKey);
-      if (existingTurns.length > 0) {
-        resumedStoryBlock = storyLog.formatForForkResume(
-          existingTurns,
-          card.name,
-          config.legacyUserName || config.userName || 'User',
-          {
-            maxContextTokens: 150_000,
-            memoryPlugin: config.memoryPlugin,
-          },
-          activeRegexScripts,
-        );
-      }
+      if (pendingFork.statData) session.statData = { ...pendingFork.statData };
     }
+    const greetingDepth = countHistoryMessages(context.history) + 1;
+    const resumedStoryBlock = storyLog.formatForForkResume(
+      context.history,
+      card.name,
+      config.legacyUserName || config.userName || 'User',
+      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: 1 },
+      activeRegexScripts,
+    );
 
     const startBundle = assembleSessionStart({
       config,
@@ -876,6 +966,8 @@ export function handlePreInvocation(
       // Scan with the same buffer PreInvocation is about to use, so this fallback bundle honors
       // keyword-triggered entries and their SillyTavern slots instead of injecting constants only.
       recentTurnTexts: scanMessages,
+      regexScripts: activeRegexScripts,
+      greetingDepth,
     });
     session.variables = startBundle.variables;
     session.statData = startBundle.statData;
@@ -942,7 +1034,8 @@ export function handlePreInvocation(
   const scopeNote = scopeSwitched
     ? '[Active Playthrough] Continue only from the selected save below. Ignore story details from any older save earlier in this host conversation.'
     : '';
-  const combinedMessage = [scopeNote, sessionStartPrefix, bundle.systemMessage, formatTurnHandoff(turnId)]
+  const choiceNote = promptInput === lastUserInput ? '' : promptInput.slice(lastUserInput.length).trim();
+  const combinedMessage = [scopeNote, sessionStartPrefix, bundle.systemMessage, choiceNote, formatTurnHandoff(turnId)]
     .filter((s) => s && s.trim().length > 0)
     .join('\n\n---\n\n');
 

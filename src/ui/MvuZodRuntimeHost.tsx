@@ -30,6 +30,7 @@ interface MvuZodRuntimeHostProps {
   runtimeRevision?: number;
   panelScope?: string;
   onScriptButtonsSync?: (scriptId: string, buttons: TavernHelperScriptButton[]) => void;
+  onWorldInfoSortSync?: (sync: { value?: string; disabled?: boolean } | null) => void;
   onApiProxy?: SandboxApiProxy;
   onHelperControl?: SandboxHelperControlHandler;
   onExportFile?: SandboxExportHandler;
@@ -50,8 +51,9 @@ interface MvuZodRuntimeHostProps {
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onMutateMessages?: SandboxMessageMutator;
   onSchemaCountChange?: (count: number) => void;
-  onScriptError?: (scriptName: string, message: string) => void;
+  onScriptError?: (scriptName: string, message: string, detail?: string) => void;
   onNotice?: (text: string) => void;
+  onRestartRequested?: () => void;
 }
 
 /**
@@ -64,6 +66,7 @@ export function MvuZodRuntimeHost({
   runtimeRevision = 0,
   panelScope,
   onScriptButtonsSync,
+  onWorldInfoSortSync,
   onApiProxy,
   onHelperControl,
   onExportFile,
@@ -86,6 +89,7 @@ export function MvuZodRuntimeHost({
   onSchemaCountChange,
   onScriptError,
   onNotice,
+  onRestartRequested,
 }: MvuZodRuntimeHostProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const iframeLoadedRef = useRef<boolean>(false);
@@ -147,6 +151,7 @@ export function MvuZodRuntimeHost({
     pendingPreparesRef.current.clear();
     onReadyChange?.(false);
     onSchemaCountChange?.(0);
+    onWorldInfoSortSync?.(null);
     iframeLoadedRef.current = false;
     lastPushedJsonRef.current = '';
     prevTurnIndexRef.current = lastTurnIndex;
@@ -161,6 +166,8 @@ export function MvuZodRuntimeHost({
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
       if (msg.type === 'tavern:alert' && typeof msg.text === 'string') {
         onNotice?.(msg.text);
+      } else if (msg.type === 'tavern:restartHelperRuntime') {
+        onRestartRequested?.();
       } else if (msg.type === 'tavern:apiProxy') {
         void replyToApiProxy(evt.source as Window, msg, onApiProxy);
       } else if (msg.type === 'tavern:helperControl') {
@@ -182,6 +189,11 @@ export function MvuZodRuntimeHost({
         }
       } else if (msg.type === 'tavern:scriptButtonsSync' && typeof msg.scriptId === 'string' && Array.isArray(msg.buttons)) {
         onScriptButtonsSync?.(msg.scriptId, normalizeScriptButtons(msg.buttons));
+      } else if (msg.type === 'tavern:worldInfoSortSync') {
+        onWorldInfoSortSync?.({
+          value: typeof msg.value === 'string' ? msg.value : undefined,
+          disabled: typeof msg.disabled === 'boolean' ? msg.disabled : undefined,
+        });
       } else if (msg.type === 'tavern:schemaRegistered' && typeof msg.count === 'number') {
         onSchemaCountChange?.(msg.count);
       } else if (msg.type === 'tavern:settlementPreview' && msg.statData && typeof msg.statData === 'object') {
@@ -241,14 +253,18 @@ export function MvuZodRuntimeHost({
           });
         }
       } else if (msg.type === 'tavern:scriptError' && typeof msg.message === 'string') {
-        onScriptError?.(typeof msg.scriptName === 'string' ? msg.scriptName : 'script', msg.message);
+        onScriptError?.(
+          typeof msg.scriptName === 'string' ? msg.scriptName : 'script',
+          msg.message,
+          typeof msg.detail === 'string' ? msg.detail : undefined,
+        );
       }
     };
     window.addEventListener('message', onMessage);
     return () => {
       window.removeEventListener('message', onMessage);
     };
-  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onHelperControl, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
+  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onHelperControl, onExportFile, onScriptButtonsSync, onWorldInfoSortSync, onNotice, onSettlementPreview]);
 
   // Only abort in-flight prepareGeneration calls when the host actually unmounts,
   // never when callback props re-bind during a turn or stat update.
@@ -322,6 +338,9 @@ export function MvuZodRuntimeHost({
       customExtensions: frontend.customExtensions,
       worldbooks: frontend.worldbooks,
       worldbookNames: frontend.worldbookNames,
+      globalWorldbookNames: frontend.globalWorldbookNames,
+      chatWorldbookName: frontend.chatWorldbookName,
+      lorebookSettings: frontend.lorebookSettings,
       charWorldbookName: frontend.charWorldbookName,
       charData: frontend.charData,
       regexScripts,

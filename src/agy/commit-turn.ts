@@ -1,7 +1,9 @@
+import { choiceNumber } from '../core/story-input.js';
 import { clearTurnHandoff } from '../core/story-turn-handoff.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { readableMvuData } from '../core/mvu-data.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
+import { applyRewriteText, compileRewritePlan, createDeterministicRewriteRng } from '../core/rewrite-engine.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
 import {
@@ -158,12 +160,37 @@ export async function commitStoryTurn(
     })
     .filter((o) => o.text.length > 0);
   const resolvedUserMessage =
+    // The writer may echo the expanded action. Preserve the player's original selection.
+    (turnPersona && choiceNumber(session.lastUserInputForCommit ?? '') && session.lastUserInputForCommit?.trim()) ||
     (args.userMessage && args.userMessage.trim()) ||
     ((!session.lastTurnPersona || turnPersona) && session.lastUserInputForCommit?.trim()) ||
     undefined;
   const turnSource = session.lastTurnSource ?? 'chat';
   const turnImTarget = session.lastTurnImTarget;
-  const text = storyTurnText(mvuRes.cleanedText, mvuRes.displayText);
+  let finalCleanedText = mvuRes.cleanedText;
+  let finalDisplayText = mvuRes.displayText;
+  if (config.rewriteEngine?.enabled && config.rewriteEngine.applyOnCommit !== false) {
+    const rewriteDoc = storage.getRewriteDocument();
+    if (rewriteDoc) {
+      const plan = compileRewritePlan(rewriteDoc, { presetName: config.rewriteEngine.activePreset });
+      if (plan.processors.length > 0) {
+        const seed = Math.floor(Math.random() * 0xffffffff) >>> 0;
+        const rewrittenCleaned = applyRewriteText(finalCleanedText, plan, {
+          rng: createDeterministicRewriteRng(seed),
+        }).text;
+        if (finalDisplayText !== undefined) {
+          finalDisplayText =
+            finalDisplayText === finalCleanedText
+              ? rewrittenCleaned
+              : applyRewriteText(finalDisplayText, plan, {
+                  rng: createDeterministicRewriteRng(seed),
+                }).text;
+        }
+        finalCleanedText = rewrittenCleaned;
+      }
+    }
+  }
+  const text = storyTurnText(finalCleanedText, finalDisplayText);
   const turn = storyLog.appendTurn(storyKey, {
     userMessage: resolvedUserMessage,
     userName,
@@ -191,6 +218,8 @@ export async function commitStoryTurn(
       turn.index,
     );
     session.writerLease.lastUsedAt = Date.now();
+    session.writerLease.pendingReuseTurnId = undefined;
+    session.writerLease.pendingReuseFloorCount = undefined;
   }
   // Story director receipt: the writer's one-line report of what this floor advanced.
   const plotAdvanceNote = typeof args.plotAdvance === 'string' ? args.plotAdvance.trim() : '';

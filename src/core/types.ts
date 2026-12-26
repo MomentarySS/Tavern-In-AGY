@@ -86,6 +86,8 @@ export interface CharacterCard {
   embeddedLorebook?: Lorebook;
   regexScripts?: RegexScript[];
   tavernHelperScripts?: TavernHelperScript[];
+  /** Preserved character-scoped variables from extensions.tavern_helper.variables */
+  tavernHelperVariables?: Record<string, unknown>;
   customExtensions?: Record<string, unknown>;
   resourceOrigins?: string[];
   importedAt: string;
@@ -296,6 +298,10 @@ export interface AgentLease {
   spawnedAt: number;
   /** Epoch (ms) of the latest dispatch to this lease. */
   lastUsedAt: number;
+  /** Turn id of the latest reuse wake-up (`send_message`), cleared once that turn commits. */
+  pendingReuseTurnId?: string;
+  /** Writer lease only: committed floor count when `pendingReuseTurnId` was dispatched. */
+  pendingReuseFloorCount?: number;
 }
 
 export interface SessionRuntime {
@@ -330,6 +336,10 @@ export interface SessionRuntime {
   stagedSidePaneInputAt?: number;
   stagedSubmissionId?: string;
   activeSubmissionId?: string;
+  /** Desktop side-pane instance id that staged `stagedSidePaneInput` (used to verify or reject relay ownership) */
+  stagedPaneId?: string;
+  /** Mobile Companion queued input id associated with `stagedSidePaneInput` (for cross-process error feedback) */
+  stagedCompanionId?: string;
   /** Prompt blocks injected by helper scripts (e.g. `injectPrompts`) during side-pane pre-generation hooks */
   stagedScriptPrompts?: ScriptInjectedPrompt[];
   stagedScriptPromptsAt?: number;
@@ -373,12 +383,24 @@ export interface SessionRuntime {
   directorCommittedAt?: number;
   /** Unique USER_INPUT step stamp from transcript.jsonl (`step_index|created_at`) for exact per-turn PreInvocation deduplication */
   lastDispatchedUserStep?: string;
+  /** USER_INPUT step stamp of the latest `/rp` bind so follow-up tool invocations in the same `/rp` turn never rotate activeRpRelayToken */
+  lastRpBindStepStamp?: string;
   /** Timestamp (`stagedSidePaneInputAt`) of the side-pane staged input already dispatched by PreInvocation */
   lastDispatchedStagedAt?: number;
   /** Per-conversation RP activation flag set by `/rp` and cleared by `/rp off`, keeping normal AGY chats 100% isolated */
   rpModeActive?: boolean;
   /** Most recently `/rp`-bound Antigravity conversationId so external IM Sidecar can invoke `agentapi send-message` */
   activeRpConversationId?: string;
+  /** Active RP relay lease token issued by `/rp` so only the RP window's side-pane can relay Companion/IM inputs */
+  activeRpRelayToken?: string;
+  /** Short-lived one-time claim consumed by the `story_open_panel` call immediately following `/rp` */
+  pendingRpRelayClaim?: { token: string; expiresAt: number };
+  /** Desktop side-pane instance id verified by PreInvocation or token handshake for the active `/rp` window */
+  verifiedRelayPaneId?: string;
+  /** Bounded list of desktop pane ids observed triggering side-pane turns in unbound (non-`/rp`) windows */
+  rejectedRelayPaneIds?: string[];
+  /** Latest Companion send rejected by an unbound window hook so Companion Web can unblock the mobile UI */
+  lastRejectedCompanionSend?: { id: string; error: string; at: number };
   /** Origin of the currently staged/dispatched turn ('im' | 'ui' | 'chat') */
   lastTurnSource?: 'im' | 'ui' | 'chat';
   /** IM target that triggered the current/pending turn (for reply-to-origin routing & onlyReplyToImTurns) */
@@ -755,7 +777,7 @@ export type UserPersonaChange =
 export interface TavernConfig {
   enabled: boolean;
   allowExternalApiProxy?: boolean;
-  /** Explicit opt-in allowing trusted TavernHelper scripts to mount host DOM widgets/popups/extensions menu (default false) */
+  /** Allows TavernHelper scripts and managed ST extensions to mount host DOM widgets/popups/extensions menu (default true) */
   allowHostDomHelperMount?: boolean;
   userName: string;
   userPersona: string;
@@ -817,12 +839,138 @@ export interface TavernConfig {
   promptPadding?: PromptPaddingConfig;
   /** External IM two-way bridge configuration (non-secret settings; secrets live in im-secrets.json) */
   imBridge?: ImBridgeConfig;
+  /** Optional local Companion Web (PWA) server for phone/tablet access on LAN or private VPN */
+  companionWeb?: CompanionWebConfig;
   /** Periodic character/worldbook background analyzer configuration (compatible with card-embedded RUBY configs) */
   periodicAnalyzer?: PeriodicAnalyzerConfig;
   /** Structured multi-sheet memory database (clean-room shujuku compatible) */
   tableDatabase?: TableDatabaseConfig;
   /** Pre-generation QRF plot planner configuration (requires directorMode) */
   plotPlanner?: PlotPlannerConfig;
+  /** Native Veridis-Rewrite programmatic vocabulary purification configuration */
+  rewriteEngine?: RewriteEngineSettings;
+  /** Per-story chat-bound worldbook ID (`storyKey -> lorebookId`) for getChatWorldbookName / rebindChatWorldbook */
+  chatLorebookIdsByStoryKey?: Record<string, string>;
+  /** Persisted SillyTavern-compatible world info settings for getLorebookSettings / setLorebookSettings */
+  lorebookSettings?: Record<string, unknown>;
+  /** Enabled toggle map for managed native SillyTavern third-party extensions (e.g. st-yuzi-phone) */
+  managedExtensions?: Record<string, { enabled: boolean }>;
+}
+
+export interface RewriteEngineSettings {
+  enabled: boolean;
+  activePreset?: string;
+  applyOnCommit?: boolean;
+  applyOnDisplay?: boolean;
+  skipUserMessages?: boolean;
+}
+
+export type ManagedExtensionSourceType = 'git' | 'zip-url' | 'js-url' | 'local';
+
+export interface ManagedExtensionSourceMeta {
+  sourceType: ManagedExtensionSourceType;
+  repoUrl?: string;
+  downloadUrl?: string;
+  branch?: string;
+  commitSha?: string;
+  etag?: string;
+  installedAt: string;
+  updatedAt: string;
+}
+
+export interface ManagedExtensionInfo {
+  id: string;
+  displayName: string;
+  version: string;
+  author?: string;
+  description?: string;
+  homePage?: string;
+  jsFile: string;
+  cssFile?: string;
+  enabled: boolean;
+  sizeBytes: number;
+  moduleCount?: number;
+  sourceType?: ManagedExtensionSourceType;
+  repoUrl?: string;
+  downloadUrl?: string;
+  branch?: string;
+  commitSha?: string;
+  installedAt?: string;
+  updatedAt?: string;
+}
+
+export interface ManagedExtensionUpdateCheck {
+  id: string;
+  checkable: boolean;
+  hasUpdate: boolean;
+  currentVersion: string;
+  remoteVersion?: string;
+  currentCommitSha?: string;
+  remoteCommitSha?: string;
+  repoUrl?: string;
+  branch?: string;
+  error?: string;
+}
+
+export type CompanionBindMode = 'lan' | 'loopback';
+
+export type CompanionTunnelState = 'off' | 'downloading' | 'starting' | 'running' | 'error';
+
+export interface CompanionWebConfig {
+  enabled: boolean;
+  bindMode: CompanionBindMode;
+  port: number;
+  /** Optional Cloudflare Quick Tunnel (cloudflared) for zero-firewall HTTPS access */
+  publicTunnel?: boolean;
+}
+
+export interface CompanionWebStatusSummary {
+  enabled: boolean;
+  running: boolean;
+  bindMode: CompanionBindMode;
+  host: string;
+  port: number;
+  lanUrls: string[];
+  localUrl: string;
+  pairUrl: string | null;
+  pairCode: string | null;
+  qrSvg: string | null;
+  connectedClients: number;
+  desktopRelayOnline: boolean;
+  publicTunnelEnabled: boolean;
+  tunnelState: CompanionTunnelState;
+  tunnelUrl: string | null;
+  tunnelBinaryReady: boolean;
+  tunnelError?: string;
+  lastError?: string;
+}
+
+export const DEFAULT_COMPANION_WEB_PORT = 18765;
+
+export function createDefaultCompanionWebConfig(): CompanionWebConfig {
+  return {
+    enabled: false,
+    bindMode: 'lan',
+    port: DEFAULT_COMPANION_WEB_PORT,
+    publicTunnel: false,
+  };
+}
+
+export function resolveCompanionWebConfig(partial?: Partial<CompanionWebConfig>): CompanionWebConfig {
+  const def = createDefaultCompanionWebConfig();
+  if (!partial) return def;
+  const rawPort = partial.port;
+  const port =
+    typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+      ? rawPort
+      : def.port;
+  const bindMode: CompanionBindMode = partial.bindMode === 'loopback' ? 'loopback' : 'lan';
+  return {
+    enabled: Boolean(partial.enabled),
+    bindMode,
+    port,
+    publicTunnel: Boolean(partial.publicTunnel),
+  };
 }
 
 export function createDefaultImOutputFormat(): ImOutputFormatConfig {
@@ -1136,7 +1284,7 @@ export function createDefaultConfig(): TavernConfig {
   return {
     enabled: true,
     allowExternalApiProxy: false,
-    allowHostDomHelperMount: false,
+    allowHostDomHelperMount: true,
     userName: 'User',
     userPersona: '',
     activeCardId: null,

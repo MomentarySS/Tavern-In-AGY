@@ -1,7 +1,7 @@
 import type { CharacterCard, Preset, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import { findMvuBlocks } from './mvu-engine.js';
-import { blankSpans, findProtectedSpans, removeSpans } from './text-ranges.js';
+import { blankSpans, findNestedTagSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
 
 export function resolveRegexScripts(
   globalScripts: readonly RegexScript[],
@@ -74,6 +74,67 @@ export function closeDanglingCotTags(input: string): string {
 
   const splitPos = dangling.bodyStart + boundary.index;
   return `${input.slice(0, splitPos)}\n</${dangling.tagName}${dangling.suffix}>\n${input.slice(splitPos)}`;
+}
+
+const PROMPT_OPTION_TAG_NAMES = [
+  'wave_options',
+  'options',
+  'choices',
+  'actions',
+  'branches',
+  'suggestions',
+  'action_options',
+  'next_actions',
+  'choice_list',
+  'user_options',
+  'player_options',
+  'story_options',
+  'prompt_options',
+] as const;
+
+function pairedPromptSpans(input: string, tagNames: readonly string[]): TextSpan[] {
+  if (!input || !input.includes('<')) return [];
+  const protectedSpans = findProtectedSpans(input, {
+    fencedCode: true,
+    inlineCode: true,
+  });
+  const scannable = blankSpans(input, protectedSpans);
+  const spans: TextSpan[] = [];
+  for (const tagName of tagNames) {
+    spans.push(...findNestedTagSpans(scannable, tagName));
+  }
+  return spans;
+}
+
+/** Only a single unambiguous menu can be the target of a numbered reply. */
+export function promptOptionBody(input: string): string {
+  const spans = pairedPromptSpans(input, PROMPT_OPTION_TAG_NAMES);
+  if (spans.length !== 1) return '';
+  const { start, end } = spans[0];
+  return input.slice(input.indexOf('>', start) + 1, input.lastIndexOf('<', end - 1)).trim();
+}
+
+function stripPairedTagsForPrompt(input: string, tagNames: readonly string[]): string {
+  const spans = pairedPromptSpans(input, tagNames);
+  if (spans.length === 0) return input;
+  return removeSpans(input, spans).replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Strips non-narrative action-option blocks (e.g. `<wave_options>`, `<options>`, `<choices>`)
+ * from historical assistant prose before sending it back into the model prompt or lorebook scanner,
+ * while ignoring literal tag mentions inside fenced/inline code blocks and never mutating stored floors.
+ */
+export function stripPromptOptionBlocks(input: string): string {
+  return stripPairedTagsForPrompt(input, PROMPT_OPTION_TAG_NAMES);
+}
+
+/**
+ * Strips `<initvar>...</initvar>` initialization blocks from opening scenes before injecting them
+ * into the model prompt (their data has already been extracted into `statData`).
+ */
+export function stripInitVarBlocks(input: string): string {
+  return stripPairedTagsForPrompt(input, ['initvar']);
 }
 
 export type FloorSegment =
@@ -422,13 +483,16 @@ export function foldUnknownCustomTags(
  * Defends against slash-separated attributes (`<img src=x/onerror=...>`, `<svg/onload=...>`),
  * embedded active containers (`<iframe>`, `<object>`, `<embed>`), and entity-encoded `javascript:` URIs.
  */
+const CSS_AT_IMPORT_RE = /@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*'|[^;])*(?:;|$)/gi;
+
 export function sanitizeStaticHtml(html: string): string {
   return html
     .replace(/<(script|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
     .replace(/<(script|iframe|object|embed)\b[^>]*\/?>/gi, '')
     .replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (full, css: string) => {
-      if (/@import|javascript:|expression\s*\(/i.test(css)) return '';
-      return full;
+      if (/javascript:|expression\s*\(/i.test(css)) return '';
+      const stripped = css.replace(CSS_AT_IMPORT_RE, '').trim();
+      return stripped ? `<style>${stripped}</style>` : '';
     })
     .replace(/[\s/]+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/(?:href|src|xlink:href|formaction|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (full, d?: string, s?: string, u?: string) => {
@@ -536,11 +600,12 @@ function isLightweightInlineStyleOnly(html: string): boolean {
   const styleBlocks = html.match(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi);
   if (!styleBlocks || styleBlocks.length === 0) return false;
   for (const block of styleBlocks) {
-    if (block.length > 350) return false;
+    if (block.length > 2500) return false;
     const inner = block.replace(/^<style\b[^>]*>|<\/style\s*>$/gi, '');
-    if (/@import|javascript:|expression\s*\(/i.test(inner)) return false;
+    if (/javascript:|expression\s*\(/i.test(inner)) return false;
+    const innerNoImport = inner.replace(CSS_AT_IMPORT_RE, '');
     // Reject global page-level or bare element selectors that could leak into the host reader UI
-    const strippedCss = stripAtRulesForSelectorCheck(inner.replace(/\/\*[\s\S]*?\*\//g, ''));
+    const strippedCss = stripAtRulesForSelectorCheck(innerNoImport.replace(/\/\*[\s\S]*?\*\//g, ''));
     const selectorRe = /(?:^|\})\s*([^{}@]+)\{/g;
     let selMatch: RegExpExecArray | null;
     while ((selMatch = selectorRe.exec(strippedCss)) !== null) {
@@ -776,6 +841,33 @@ export function splitFloorSegments(input: string): FloorSegment[] {
   return segments;
 }
 
+const INLINE_STYLED_HTML_RE = /<(?:span|img|font|mark|ruby)\b[^>]+>/i;
+
+function pushInlineHtmlOrText(segments: FloorSegment[], para: string): void {
+  if (!INLINE_STYLED_HTML_RE.test(para)) {
+    segments.push({ kind: 'text', content: para });
+    return;
+  }
+  const lines = para.split(/\r?\n/);
+  const textLines: string[] = [];
+  const flushLines = () => {
+    if (textLines.length > 0) {
+      segments.push({ kind: 'text', content: textLines.join('\n') });
+      textLines.length = 0;
+    }
+  };
+  for (const line of lines) {
+    if (INLINE_STYLED_HTML_RE.test(line)) {
+      flushLines();
+      const sanitized = sanitizeStaticHtml(line.trim());
+      if (sanitized) segments.push({ kind: 'html', html: sanitized });
+    } else if (line.trim()) {
+      textLines.push(line);
+    }
+  }
+  flushLines();
+}
+
 function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
   if (needsSandboxWidget(chunk)) {
     // Preserve leading plain prose before the first styled/interactive HTML block so prose stays Warm Ink Serif
@@ -784,7 +876,7 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
       const leading = chunk.slice(0, firstHtmlTag).trim();
       const htmlPart = chunk.slice(firstHtmlTag).trim();
       if (leading) {
-        segments.push({ kind: 'text', content: leading });
+        pushTextOrHtml(segments, leading);
       }
       if (htmlPart) {
         segments.push({ kind: 'widget', html: htmlPart, title: extractHtmlTitle(htmlPart) });
@@ -794,10 +886,10 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
     segments.push({ kind: 'widget', html: chunk, title: extractHtmlTitle(chunk) });
     return;
   }
-  // If chunk contains inline lightweight HTML wrapper tags like <div style=...> or <table>,
-  // split on blank lines (preserving multi-line open HTML containers) so surrounding plain prose
-  // paragraphs stay `kind: 'text'` and keep Warm Ink Serif Markdown rendering.
-  if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(chunk)) {
+  // If chunk contains inline lightweight HTML wrapper tags like <div style=...>, <table>, or inline
+  // styled beautifier tags (<span style=...>, <img src=...>, <font color=...>), split on blank lines
+  // (preserving multi-line open HTML containers) so surrounding plain prose stays `kind: 'text'`.
+  if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(chunk) || INLINE_STYLED_HTML_RE.test(chunk)) {
     const rawParas = chunk.split(/\n{2,}/);
     const mergedParas: string[] = [];
     for (const p of rawParas) {
@@ -820,6 +912,9 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
       if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(para)) {
         flushText();
         segments.push({ kind: 'html', html: sanitizeStaticHtml(para) });
+      } else if (INLINE_STYLED_HTML_RE.test(para)) {
+        flushText();
+        pushInlineHtmlOrText(segments, para);
       } else {
         textBuf.push(para);
       }

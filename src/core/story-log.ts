@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from './types.js';
-import { applyRegexScripts } from './regex-engine.js';
+import { applyRegexScripts, stripPromptOptionBlocks } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
 import { splitMvuNarrative } from './mvu-engine.js';
 import {
@@ -62,15 +62,62 @@ export interface ResumeBudgetOptions {
   maxTurns?: number;
   /** Optional memory plugin config; when enabled, only recentFullFloors are sent in full prose and earlier turns are condensed to memorySummary. */
   memoryPlugin?: Partial<MemoryPluginConfig>;
+  /**
+   * Starting SillyTavern message depth for the most recent historical message (default: 0).
+   * Pass `1` when a new current-turn user input follows the history so the previous AI floor
+   * receives `depth = 1` and `minDepth: 1` promptOnly cleanup regexes match as in SillyTavern.
+   */
+  depthOffset?: number;
+}
+
+/**
+ * Counts how many SillyTavern chat messages (user + assistant) are represented by `turns`,
+ * used to compute the accurate depth of Turn #0 (opening greeting) before `turns`.
+ */
+export function countHistoryMessages(turns: readonly StoryTurn[]): number {
+  let count = 0;
+  for (const t of turns) {
+    if (t.userMessage) count += 1;
+    if (!t.userOnly) count += 1;
+  }
+  return count;
+}
+
+function sanitizeAiTurnForPrompt(
+  narrative: string,
+  regexScripts: RegexScript[],
+  aiDepth: number,
+  macroCtx: {
+    char: string;
+    user: string;
+    persona: string;
+    scenario: string;
+    vars: Record<string, string>;
+  },
+): string {
+  const withoutMemory = stripMemorySummaryTags(narrative);
+  const afterRegex =
+    regexScripts.length > 0
+      ? applyRegexScripts(withoutMemory, regexScripts, {
+          placement: 2,
+          target: 'prompt',
+          depth: aiDepth,
+          macroCtx,
+        })
+      : withoutMemory;
+  return stripPromptOptionBlocks(afterRegex);
 }
 
 // Keep at most one recently-read archive's snapshots; large archives use the uncached path.
 const SNAPSHOT_CACHE_MAX_FILE_BYTES = 32 * 1024 * 1024;
 const SNAPSHOT_CACHE_TTL_MS = 10_000;
+const TURNS_LRU_CACHE_CAPACITY = 3;
 
 export class StoryLogStore {
   private readonly storiesDir: string;
+  private readonly turnsCache = new Map<string, { revision: string; turns: StoryTurn[] }>();
   private snapshotCache?: {
+    storyKey: string;
     revision: string;
     snapshots: Map<string, StoryTurn['statData']>;
     timer: ReturnType<typeof setTimeout>;
@@ -85,6 +132,14 @@ export class StoryLogStore {
 
   private filePath(storyKey: string): string {
     return path.join(this.storiesDir, `${safeKey(storyKey)}.jsonl`);
+  }
+
+  private invalidateStoryCache(storyKey: string): void {
+    this.turnsCache.delete(storyKey);
+    if (this.snapshotCache && this.snapshotCache.storyKey === storyKey) {
+      clearTimeout(this.snapshotCache.timer);
+      this.snapshotCache = undefined;
+    }
   }
 
   getFileRevision(storyKey: string): { revision: string; exists: boolean; size: number } | null {
@@ -163,21 +218,49 @@ export class StoryLogStore {
     const p = this.filePath(storyKey);
     if (!fs.existsSync(p)) {
       fs.writeFileSync(p, '', 'utf8');
+      this.invalidateStoryCache(storyKey);
     }
     return { slotId, storyKey };
   }
 
   deleteSlot(storyKey: string): void {
     const p = this.filePath(storyKey);
-    if (fs.existsSync(p)) {
-      fs.unlinkSync(p);
+    try {
+      if (fs.existsSync(p)) {
+        fs.unlinkSync(p);
+      }
+    } finally {
+      this.invalidateStoryCache(storyKey);
     }
   }
 
   readTurns(storyKey: string): StoryTurn[] {
+    const stamp = this.getFileRevision(storyKey);
+    if (!stamp || !stamp.exists) {
+      this.invalidateStoryCache(storyKey);
+      return [];
+    }
+
+    const cached = this.turnsCache.get(storyKey);
+    if (cached && cached.revision === stamp.revision) {
+      // Promote to MRU and return a shallow array copy so caller mutations do not pollute cache.
+      this.turnsCache.delete(storyKey);
+      this.turnsCache.set(storyKey, cached);
+      return cached.turns.slice();
+    }
+
+    this.turnsCache.delete(storyKey);
     const p = this.filePath(storyKey);
-    if (!fs.existsSync(p)) return [];
-    const lines = fs.readFileSync(p, 'utf8').split(/\r?\n/).filter(Boolean);
+    let raw: string;
+    try {
+      raw = fs.readFileSync(p, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return [];
+      }
+      throw err;
+    }
+    const lines = raw.split(/\r?\n/).filter(Boolean);
     const turns: StoryTurn[] = [];
     for (const line of lines) {
       try {
@@ -186,7 +269,19 @@ export class StoryLogStore {
         // Skip corrupted line defensively
       }
     }
-    return turns;
+
+    // Only publish to LRU cache when the file did not change mid-read.
+    const afterStamp = this.getFileRevision(storyKey);
+    if (afterStamp?.exists && afterStamp.revision === stamp.revision) {
+      while (this.turnsCache.size >= TURNS_LRU_CACHE_CAPACITY) {
+        const oldestKey = this.turnsCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.turnsCache.delete(oldestKey);
+      }
+      this.turnsCache.set(storyKey, { revision: stamp.revision, turns });
+    }
+
+    return turns.slice();
   }
 
   readSnapshots(storyKey: string, turnIds: string[]): Map<string, StoryTurn['statData']> {
@@ -206,7 +301,7 @@ export class StoryLogStore {
       if (cacheable && this.getFileRevision(storyKey)?.revision === stamp.revision) {
         const timer = setTimeout(() => { this.snapshotCache = undefined; }, SNAPSHOT_CACHE_TTL_MS);
         timer.unref();
-        this.snapshotCache = { revision: stamp.revision, snapshots, timer };
+        this.snapshotCache = { storyKey, revision: stamp.revision, snapshots, timer };
       } else {
         return new Map(turnIds.map(id => [id, snapshots.get(id)]));
       }
@@ -241,7 +336,11 @@ export class StoryLogStore {
         }
       }
     }
-    fs.appendFileSync(p, prefix + JSON.stringify(turn) + '\n', 'utf8');
+    try {
+      fs.appendFileSync(p, prefix + JSON.stringify(turn) + '\n', 'utf8');
+    } finally {
+      this.invalidateStoryCache(storyKey);
+    }
     return turn;
   }
 
@@ -265,20 +364,28 @@ export class StoryLogStore {
     if (typeof latest?.turnId !== 'string' || latest.turnId !== expectedTurnId) return false;
     if (next !== undefined && (!isDeepStrictEqual(latest.statData, next) || !latest.statDataReplaced)) {
       const updated = Buffer.from(JSON.stringify({ ...latest, statData: next, statDataReplaced: true }));
-      this.replaceLogFile(file, Buffer.concat([bytes.subarray(0, start), updated, bytes.subarray(end)]));
+      try {
+        this.replaceLogFile(file, Buffer.concat([bytes.subarray(0, start), updated, bytes.subarray(end)]));
+      } finally {
+        this.invalidateStoryCache(storyKey);
+      }
     }
     return true;
   }
 
   editTurn(storyKey: string, turnId: string, narrative: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
-    const target = turns.find((t) => t.turnId === turnId);
-    if (target) {
+    const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (idx !== -1) {
       const { cleanedText, displayText } = splitMvuNarrative(narrative);
       const text = storyTurnText(displayText === undefined ? narrative : cleanedText, displayText);
-      target.narrative = text.narrative;
-      target.displayNarrative = text.displayNarrative;
+      const target: StoryTurn = {
+        ...turns[idx],
+        narrative: text.narrative,
+        displayNarrative: text.displayNarrative,
+      };
       if (text.memorySummary) target.memorySummary = text.memorySummary;
+      turns[idx] = target;
       this.rewrite(storyKey, turns);
     }
     return turns;
@@ -286,14 +393,16 @@ export class StoryLogStore {
 
   editTurnUserMessage(storyKey: string, turnId: string, userMessage: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
-    const target = turns.find((t) => t.turnId === turnId);
-    if (target) {
+    const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (idx !== -1) {
+      const target: StoryTurn = { ...turns[idx] };
       const cleaned = userMessage.trim();
       if (cleaned) {
         target.userMessage = cleaned;
       } else {
         delete target.userMessage;
       }
+      turns[idx] = target;
       this.rewrite(storyKey, turns);
     }
     return turns;
@@ -301,14 +410,16 @@ export class StoryLogStore {
 
   editTurnSummary(storyKey: string, turnId: string, memorySummary: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
-    const target = turns.find((t) => t.turnId === turnId);
-    if (target) {
+    const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (idx !== -1) {
+      const target: StoryTurn = { ...turns[idx] };
       const cleaned = memorySummary.trim();
       if (cleaned) {
         target.memorySummary = cleaned;
       } else {
         delete target.memorySummary;
       }
+      turns[idx] = target;
       this.rewrite(storyKey, turns);
     }
     return turns;
@@ -389,7 +500,7 @@ export class StoryLogStore {
       const fullBlocks: string[] = [];
       let usedTokens = 0;
       let usedBytes = 0;
-      let msgDepth = 0;
+      let msgDepth = Math.max(0, Math.floor(opts.depthOffset ?? 0));
 
       for (let i = split.fullEntries.length - 1; i >= 0; i--) {
         const { turn: t, includeUserFull } = split.fullEntries[i];
@@ -410,16 +521,7 @@ export class StoryLogStore {
           parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
         }
         if (!t.userOnly) {
-          const strippedNarrative = stripMemorySummaryTags(t.narrative);
-          const aiText =
-            regexScripts.length > 0
-              ? applyRegexScripts(strippedNarrative, regexScripts, {
-                  placement: 2,
-                  target: 'prompt',
-                  depth: aiDepth,
-                  macroCtx: resumeMacroCtx(t),
-                })
-              : strippedNarrative;
+          const aiText = sanitizeAiTurnForPrompt(t.narrative, regexScripts, aiDepth, resumeMacroCtx(t));
           parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
         }
 
@@ -503,7 +605,7 @@ export class StoryLogStore {
     const selectedBlocks: string[] = [];
     let usedTokens = 0;
     let usedBytes = 0;
-    let msgDepth = 0;
+    let msgDepth = Math.max(0, Math.floor(opts.depthOffset ?? 0));
 
     for (let i = candidateTurns.length - 1; i >= 0; i--) {
       const t = candidateTurns[i];
@@ -524,15 +626,7 @@ export class StoryLogStore {
         parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
       }
       if (!t.userOnly) {
-        const aiText =
-          regexScripts.length > 0
-            ? applyRegexScripts(t.narrative, regexScripts, {
-                placement: 2,
-                target: 'prompt',
-                depth: aiDepth,
-                macroCtx: resumeMacroCtx(t),
-              })
-            : t.narrative;
+        const aiText = sanitizeAiTurnForPrompt(t.narrative, regexScripts, aiDepth, resumeMacroCtx(t));
         parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
       }
 
@@ -568,7 +662,11 @@ export class StoryLogStore {
 
   private rewrite(storyKey: string, turns: StoryTurn[]): void {
     const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
-    this.replaceLogFile(this.filePath(storyKey), body);
+    try {
+      this.replaceLogFile(this.filePath(storyKey), body);
+    } finally {
+      this.invalidateStoryCache(storyKey);
+    }
   }
 
   private replaceLogFile(p: string, body: string | Buffer): void {

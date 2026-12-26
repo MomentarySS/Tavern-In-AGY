@@ -34,6 +34,9 @@ export interface CardFrontendPayload {
   customExtensions: Record<string, unknown>;
   worldbooks?: SandboxWorldbookSnapshot[];
   worldbookNames?: string[];
+  globalWorldbookNames?: string[];
+  chatWorldbookName?: string | null;
+  lorebookSettings?: Record<string, unknown>;
   charWorldbookName?: string | null;
   charData?: SandboxCharData;
 }
@@ -59,7 +62,7 @@ interface TavernFrontendHostProps {
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onMutateMessages?: SandboxMessageMutator;
-  onScriptError?: (scriptName: string, message: string) => void;
+  onScriptError?: (scriptName: string, message: string, detail?: string) => void;
 }
 
 /** Manual template preview in Settings. Card helper scripts run in the shared runtime. */
@@ -176,8 +179,9 @@ export function TavernFrontendHost({
         }
       } else if (msg.type === 'tavern:scriptError' && typeof msg.message === 'string') {
         const name = typeof msg.scriptName === 'string' ? msg.scriptName : 'script';
+        const detail = typeof msg.detail === 'string' ? msg.detail : undefined;
         setHostLog(`脚本异常 [${name}]：${msg.message}`);
-        onScriptError?.(name, msg.message);
+        onScriptError?.(name, msg.message, detail);
       } else if (msg.type === 'tavern:toast' && typeof msg.text === 'string' && msg.text.trim()) {
         setHostLog(`卡片提示：${msg.text.trim()}`);
       }
@@ -231,6 +235,9 @@ export function TavernFrontendHost({
       customExtensions: frontend.customExtensions,
       worldbooks: frontend.worldbooks,
       worldbookNames: frontend.worldbookNames,
+      globalWorldbookNames: frontend.globalWorldbookNames,
+      chatWorldbookName: frontend.chatWorldbookName,
+      lorebookSettings: frontend.lorebookSettings,
       charWorldbookName: frontend.charWorldbookName,
       charData: frontend.charData,
       presetNames,
